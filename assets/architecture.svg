@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="710" viewBox="0 0 1080 710" role="img" aria-labelledby="title description">
+  <title id="title">Mac Finder Archive architecture</title>
+  <desc id="description">Archive Mac folders to Baidu Netdisk, free local disk space, and restore files on demand. Finder Services queue and hash a folder, then a local bridge archives its original tree and manifest. Verification precedes local space release. Finder can browse a read-only index, a placeholder can restore one file in place, and a reconnected library can restore a folder under a chosen root.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #182c42; }
+      .heading { font-size: 33px; font-weight: 700; }
+      .subtitle { font-size: 18px; fill: #31516c; }
+      .panel-letter, .panel-title { font-size: 23px; font-weight: 700; }
+      .panel-letter { fill: #224f78; }
+      .area-label { font-size: 15px; font-weight: 700; letter-spacing: 1.2px; fill: #315f87; }
+      .card-title { font-size: 17px; font-weight: 700; }
+      .detail, .note { font-size: 15px; fill: #40566a; }
+      .cloud-label { fill: #286767; }
+      .cloud-path { font-size: 16px; font-weight: 700; fill: #245e60; }
+      .control { fill: #8a451e; }
+      .connector { fill: none; stroke: #507490; stroke-width: 1.8; marker-end: url(#arrow); }
+      .check-connector { fill: none; stroke: #af6234; stroke-width: 1.8; marker-end: url(#check-arrow); }
+    </style>
+    <marker id="arrow" viewBox="0 0 8 8" markerWidth="7" markerHeight="7" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#507490"/>
+    </marker>
+    <marker id="check-arrow" viewBox="0 0 8 8" markerWidth="7" markerHeight="7" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#af6234"/>
+    </marker>
+  </defs>
+
+  <rect width="1080" height="710" fill="#fff"/>
+  <text class="heading" x="36" y="49">Mac Finder Archive</text>
+  <text class="subtitle" x="36" y="76">Archive Mac folders to Baidu Netdisk, free local disk space, and restore files on demand.</text>
+  <text class="note" x="36" y="98">Preserve folder structure and recover on this Mac or a new one.</text>
+
+  <g aria-label="Archive and release">
+    <text class="panel-letter" x="36" y="127">a</text>
+    <text class="panel-title" x="63" y="127">Archive and release</text>
+
+    <rect x="36" y="143" width="724" height="244" rx="12" fill="#f5f8fc" stroke="#d1deea"/>
+    <rect x="782" y="143" width="262" height="244" rx="12" fill="#edf7f5" stroke="#b6d6d2"/>
+    <text class="area-label" x="54" y="173">LOCAL MAC</text>
+    <text class="area-label cloud-label" x="800" y="173">BAIDU NETDISK</text>
+
+    <g fill="#fff" stroke="#b9cddd">
+      <rect x="54" y="192" width="176" height="80" rx="8"/>
+      <rect x="251" y="192" width="212" height="80" rx="8"/>
+      <rect x="484" y="192" width="258" height="80" rx="8"/>
+      <rect x="54" y="291" width="337" height="80" rx="8"/>
+    </g>
+    <rect x="425" y="291" width="317" height="80" rx="8" fill="#fff5ec" stroke="#dbab86" stroke-width="1.2"/>
+
+    <g>
+      <text class="card-title" x="68" y="217">Finder Services</text>
+      <text class="detail" x="68" y="240">Select a folder and</text>
+      <text class="detail" x="68" y="259">an archive action</text>
+
+      <text class="card-title" x="265" y="217">Archive manager</text>
+      <text class="detail" x="265" y="240">Queue and snapshot</text>
+      <text class="detail" x="265" y="259">Compute per-file SHA-256</text>
+
+      <text class="card-title" x="498" y="217">Loopback bridge + bdpan</text>
+      <text class="detail" x="498" y="240">Upload files as needed</text>
+      <text class="detail" x="498" y="259">Reuse matching cloud objects</text>
+
+      <text class="card-title" x="68" y="316">Keep originals or free space</text>
+      <text class="detail" x="68" y="339">Release needs approval and a local recheck</text>
+      <text class="detail" x="68" y="358">Keep local paths with same-name placeholders</text>
+
+      <text class="card-title control" x="439" y="316">Verify cloud archive</text>
+      <text class="detail" x="439" y="339">Reuse a SHA-256 proof or read back</text>
+      <text class="detail" x="439" y="358">Check the folder tree and manifest</text>
+    </g>
+
+    <path class="connector" d="M230 232H248"/>
+    <path class="connector" d="M463 232H481"/>
+    <path class="connector" d="M742 232H779"/>
+    <path class="check-connector" d="M425 331H394"/>
+    <path class="check-connector" d="M782 331H745"/>
+
+    <text class="cloud-path" x="800" y="213">… / &lt;library-id&gt; /</text>
+    <path d="M808 223v93m0-67h13m-13 67h13" fill="none" stroke="#7cafaa" stroke-width="1.5" stroke-linecap="round"/>
+    <g>
+      <title>原件 / source / relative path</title>
+      <text class="cloud-path" x="828" y="254">Originals</text>
+      <text class="detail" x="828" y="276">&lt;source&gt; / &lt;relative path&gt;</text>
+    </g>
+    <g>
+      <title>归档信息</title>
+      <text class="cloud-path" x="828" y="321">Archive metadata</text>
+      <text class="detail" x="828" y="343">Manifests and restore paths</text>
+    </g>
+
+    <circle cx="41" cy="411" r="3" fill="#af6234"/>
+    <text class="note" x="54" y="416">If verification is interrupted, originals stay in place. Retry can reuse files already verified in the cloud.</text>
+  </g>
+
+  <path d="M36 438H1044" stroke="#dae3eb"/>
+
+  <g aria-label="Browse and recover">
+    <text class="panel-letter" x="36" y="471">b</text>
+    <text class="panel-title" x="63" y="471">Browse and recover</text>
+
+    <g fill="#f5f8fc" stroke="#d1deea">
+      <rect x="36" y="486" width="255" height="56" rx="8"/>
+      <rect x="36" y="551" width="255" height="56" rx="8"/>
+      <rect x="36" y="616" width="255" height="56" rx="8"/>
+    </g>
+    <g fill="#fff" stroke="#c3d2e0">
+      <rect x="318" y="486" width="339" height="56" rx="8"/>
+      <rect x="318" y="551" width="339" height="56" rx="8"/>
+      <rect x="318" y="616" width="339" height="56" rx="8"/>
+    </g>
+    <g fill="#edf7f5" stroke="#b6d6d2">
+      <rect x="684" y="486" width="360" height="56" rx="8"/>
+      <rect x="684" y="551" width="360" height="56" rx="8"/>
+      <rect x="684" y="616" width="360" height="56" rx="8"/>
+    </g>
+
+    <text class="card-title" x="50" y="509">Finder sidebar</text>
+    <text class="detail" x="50" y="529">Open the archive location</text>
+    <text class="card-title" x="332" y="509">File Provider</text>
+    <text class="detail" x="332" y="529">Read-only cloud index</text>
+    <text class="card-title" x="698" y="509">Browse or open on demand</text>
+    <text class="detail" x="698" y="529">List files without a bulk download</text>
+
+    <text class="card-title" x="50" y="574">Original folder</text>
+    <text class="detail" x="50" y="594">Double-click a placeholder</text>
+    <text class="card-title" x="332" y="574">Fetch one file</text>
+    <text class="detail" x="332" y="594">Verify its SHA-256</text>
+    <text class="card-title" x="698" y="574">Write back to the original path</text>
+    <text class="detail" x="698" y="594">Replace the placeholder with the verified file</text>
+
+    <text class="card-title" x="50" y="639">This Mac or a new Mac</text>
+    <text class="detail" x="50" y="659">Reconnect the library</text>
+    <text class="card-title" x="332" y="639">Same account + library ID</text>
+    <text class="detail" x="332" y="659">Choose an archive and destination root</text>
+    <text class="card-title" x="698" y="639">Restore the selected folder</text>
+    <text class="detail" x="698" y="659">Preserve relative paths under the chosen root</text>
+
+    <path class="connector" d="M291 514H315"/>
+    <path class="connector" d="M657 514H681"/>
+    <path class="connector" d="M291 579H315"/>
+    <path class="connector" d="M657 579H681"/>
+    <path class="connector" d="M291 644H315"/>
+    <path class="connector" d="M657 644H681"/>
+  </g>
+</svg>
