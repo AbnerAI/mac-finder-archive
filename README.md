@@ -16,7 +16,7 @@ Both apps were built from this source and passed local signature verification on
 
 ### Prebuilt Intel preview
 
-On an Intel Mac with macOS 15 or later, unzip `mac-finder-archive-0.6.15-intel-preview.zip` and follow the included `INSTALL.txt`. Both apps are already built. Set up Python and authorize Baidu Netdisk as described in the guide. The preview uses ad hoc signatures, so macOS may ask you to approve each app in Privacy & Security. Installation and File Provider activation on a second Mac have yet to be verified.
+On an Intel Mac with macOS 15 or later, unzip the [Intel preview](https://github.com/AbnerAI/mac-finder-archive/releases/tag/v0.6.16-intel-preview) and follow the included `INSTALL.txt`. Both apps are already built. Set up Python and authorize Baidu Netdisk as described in the guide. The preview uses ad hoc signatures, so macOS may ask you to approve each app in Privacy & Security. Installation and File Provider activation on a second Mac have yet to be verified.
 
 ### Build from source
 
@@ -103,6 +103,7 @@ Finder Services submit a folder to the menu bar app, which uses `bdpan` to trans
 - **The Services item is missing.** Open the main app from `~/Applications` and verify that Finder has selected a local folder. You can also start the job from the Archive Manager.
 - **The Finder location is missing.** Check that both apps are in your user’s `~/Applications`, enable the extension in System Settings, then click **在 Finder 中打开归档** again in the manager.
 - **The CLI fails verification or needs authorization.** Check the version, architecture and SHA-256 if the binary fails verification. If its authorization has expired, use the Baidu login flow on this Mac again, then retry the job. [Baidu’s authorization instructions](https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/reference/authentication.md)
+- **Baidu reports error 20013 while initializing its app folder.** The app checks the destination and retries an interrupted upload if it confirms that the file is absent. Matching cloud files are verified and reused. If Baidu keeps returning the error, the archive remains incomplete and local originals are preserved.
 - **A file with the same name already exists at the destination.** Restore preserves conflicting items. Choose another destination if you want to compare the contents yourself.
 
 Baidu credentials are managed locally by `bdpan`. Keep the generated library ID, connection settings, transfer queue, and cache on your Mac. For issue reports, share your macOS version, processor architecture, app version, and error text with personal details removed.

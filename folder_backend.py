@@ -346,43 +346,58 @@ class FolderLibrary:
 
     def upload(self, path, local, *, file_row=None):
         self.ensure_parent(path)
-        try:
-            result = self.backend.request("upload", [local, path])
-        except RequestError as error:
-            if not error.uncertain_write:
-                raise
-            # An error may precede or follow the actual write. A single read
-            # of the named object resolves an ambiguous acknowledgement
-            # without issuing a second upload or overwriting an existing file.
+        for delay in (2, 6, 15, None):
             try:
-                parent, _, name = path.rpartition("/")
-                versions = {}
-                kind = self.listing(parent, optional=True, versions=versions).get(name)
-                if kind is True:
-                    raise RequestError(409, "remote_name_conflict")
-                if kind is False:
-                    if file_row is not None:
-                        self.check_file_versions(parent, [file_row], versions)
-                        return True
-                    with tempfile.TemporaryDirectory(dir=self.backend.temp) as scratch:
-                        observed = Path(scratch) / "after-upload"
-                        self.download(path, observed, local.stat().st_size)
-                        with local.open("rb") as expected, observed.open("rb") as got:
-                            while True:
-                                chunk = expected.read(BLOCK)
-                                if chunk != got.read(BLOCK):
-                                    raise RequestError(409, "remote_file_changed")
-                                if not chunk:
-                                    return
-            except RequestError as check:
-                if check.status == 409:
+                result = self.backend.request("upload", [local, path])
+            except RequestError as error:
+                if not error.uncertain_write:
                     raise
-                raise error from check
-            raise
-        receipt = result.get("remote_path") or result.get("saved_path")
-        if (receipt not in (path, "/apps/bdpan/" + path, "我的应用数据/bdpan/" + path)
-                or result.get("action") not in ("created", "unchanged")):
+                retry = (delay is not None and error.status == 502 and
+                         str(error) == "bdpan_failure_20013" and error.detail == "baidu_root_initialization")
+                if retry:
+                    time.sleep(delay)
+                # Reconcile every uncertain acknowledgement. Only the explicit
+                # root-initialization failure permits a resend, and only after a
+                # successful listing shows that the destination is unoccupied.
+                try:
+                    saved = self.verify_attempted_upload(path, local, file_row)
+                except RequestError as check:
+                    if check.status == 409 or str(check) == "bdpan_authorization_required":
+                        raise
+                    raise error from check
+                if saved:
+                    return True if file_row is not None else None
+                if not retry:
+                    raise
+            else:
+                receipt = result.get("remote_path") or result.get("saved_path")
+                if (receipt not in (path, "/apps/bdpan/" + path, "我的应用数据/bdpan/" + path)
+                        or result.get("action") not in ("created", "unchanged")):
+                    raise RequestError(409, "remote_name_conflict")
+                return
+
+    def verify_attempted_upload(self, path, local, file_row):
+        parent, _, name = path.rpartition("/")
+        versions = {}
+        entries = self.listing(parent, versions=versions)
+        if any(folded(other) == folded(name) and (other != name or directory)
+               for other, directory in entries.items()):
             raise RequestError(409, "remote_name_conflict")
+        if name not in entries:
+            return False
+        if file_row is not None:
+            self.check_file_versions(parent, [file_row], versions)
+            return True
+        with tempfile.TemporaryDirectory(dir=self.backend.temp) as scratch:
+            observed = Path(scratch) / "after-upload"
+            self.download(path, observed, local.stat().st_size)
+            with local.open("rb") as expected, observed.open("rb") as got:
+                while True:
+                    chunk = expected.read(BLOCK)
+                    if chunk != got.read(BLOCK):
+                        raise RequestError(409, "remote_file_changed")
+                    if not chunk:
+                        return True
 
     def publish_metadata(self, path, expected, old, conflict="folder_already_exists"):
         if old is None:

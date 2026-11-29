@@ -40,7 +40,7 @@ def build(output):
         usage = "归档你选择的文件夹，或按你确认的操作在校验后移除原件或恢复文件。"
         info = dict(CFBundleIdentifier="com.localtest.BaiduSelectedFolders", CFBundleExecutable="BaiduSelectedFolders",
                     CFBundleName="BaiduSelectedFolders", CFBundleDisplayName="百度归档", CFBundlePackageType="APPL",
-                    CFBundleVersion="20", CFBundleShortVersionString="0.6.15", LSMinimumSystemVersion="15.0",
+                    CFBundleVersion="21", CFBundleShortVersionString="0.6.16", LSMinimumSystemVersion="15.0",
                     NSServices=services, NSHighResolutionCapable=True, LSBackgroundOnly=True,
                     NSDesktopFolderUsageDescription=usage, NSDocumentsFolderUsageDescription=usage,
                     NSDownloadsFolderUsageDescription=usage)
