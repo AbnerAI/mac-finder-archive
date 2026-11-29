@@ -7,8 +7,9 @@ final class FolderProgressWindow: NSPanel {
     private let count = NSTextField(labelWithString: "")
     private let details = NSTextView()
     private let backgroundNote = NSTextField(labelWithString: "")
+    private let pauseButton = NSButton()
 
-    init(target: AnyObject, action: Selector) {
+    init(target: AnyObject, showManager: Selector, togglePause: Selector) {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 470, height: 275),
                    styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
                    backing: .buffered, defer: false)
@@ -40,8 +41,12 @@ final class FolderProgressWindow: NSPanel {
         scroll.documentView = details
         backgroundNote.font = .systemFont(ofSize: 11)
         backgroundNote.textColor = .secondaryLabelColor
-        let button = NSButton(title: "查看全部任务", target: target, action: action)
-        let footer = NSStackView(views: [backgroundNote, button])
+        pauseButton.target = target
+        pauseButton.action = togglePause
+        pauseButton.bezelStyle = .rounded
+        let button = NSButton(title: "查看全部任务", target: target, action: showManager)
+        let actions = NSStackView(views: [pauseButton, button])
+        let footer = NSStackView(views: [backgroundNote, actions])
         footer.distribution = .equalSpacing
         let stack = NSStackView(views: [folder, phase, bar, count, scroll, footer])
         stack.orientation = .vertical
@@ -66,6 +71,11 @@ final class FolderProgressWindow: NSPanel {
     override var canBecomeKey: Bool { return false }
     override var canBecomeMain: Bool { return false }
 
+    func updatePauseButton(title: String, enabled: Bool) {
+        pauseButton.title = title
+        pauseButton.isEnabled = enabled
+    }
+
     func showIssue(_ message: String) {
         folder.stringValue = "归档未能开始"
         folder.toolTip = nil
@@ -79,24 +89,30 @@ final class FolderProgressWindow: NSPanel {
         backgroundNote.stringValue = "请处理后重新提交"
     }
 
-    func update(job: FolderJob, stage: String, verified: Int, total: Int) {
+    func update(job: FolderJob, stage: String, verified: Int, total: Int, queuePaused: Bool) {
         folder.stringValue = job.cloudRelativePath
         folder.toolTip = job.path
-        let busy = [.queued, .running, .retrying].contains(job.state)
-        backgroundNote.stringValue = busy ? "关闭窗口后继续在后台处理" : "任务结果已保存"
-        let progressKnown = job.state == .running && total > 0 && verified < total
+        let waitingPaused = queuePaused && job.state.isWaiting
+        let busy = job.state == .running || (job.state.isWaiting && !waitingPaused)
+        if waitingPaused {
+            backgroundNote.stringValue = "继续后会核验已上传内容"
+        } else {
+            backgroundNote.stringValue = busy ? "关闭窗口后继续在后台处理" : "任务结果已保存"
+        }
+        let progressKnown = total > 0 && verified < total && (job.state == .running || waitingPaused)
         bar.isIndeterminate = busy && !progressKnown
         bar.maxValue = Double(max(total, 1))
         bar.doubleValue = job.state == .complete ? bar.maxValue : Double(min(max(verified, 0), max(total, 0)))
         if bar.isIndeterminate { bar.startAnimation(nil) } else { bar.stopAnimation(nil) }
-        count.stringValue = job.state == .running && total > 0 ? "已处理文件 \(verified) / \(total)" : ""
+        count.stringValue = (job.state == .running || waitingPaused) && total > 0 ? "已处理文件 \(verified) / \(total)" : ""
         switch job.state {
         case .queued:
-            phase.stringValue = "已加入队列"
+            phase.stringValue = waitingPaused ? "已暂停" : "已加入队列"
         case .running:
-            phase.stringValue = stage.isEmpty ? "正在准备归档" : stage
+            let currentStage = stage.isEmpty ? "正在准备归档" : stage
+            phase.stringValue = queuePaused ? "正在暂停 · " + currentStage : currentStage
         case .retrying:
-            phase.stringValue = "等待自动重试"
+            phase.stringValue = waitingPaused ? "已暂停" : "等待自动重试"
         case .failed:
             phase.stringValue = "归档未完成"
             bar.doubleValue = 0

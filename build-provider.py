@@ -16,8 +16,8 @@ HOST_ID = "com.localtest.MacArchiveLab.Finder.LocalTrial"
 HOST_EXECUTABLE = "MacArchiveFolderLabLocal"
 PROVIDER_EXECUTABLE = "MacArchiveProvider"
 MINIMUM = "15.0"
-VERSION = "0.8"
-BUILD = "8"
+VERSION = "0.9"
+BUILD = "9"
 
 
 def read_plist(path):

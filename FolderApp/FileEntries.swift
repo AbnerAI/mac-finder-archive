@@ -65,14 +65,15 @@ private func makeFileEntries() throws -> Data {
     let stageParts = try entryComponents(request.staging)
     let storage = try ticketApplicationSupportRoot()
     let storageParts = try entryComponents(storage.path)
-    let libraryID = try fetchCurrentLibraryID()
     guard cloudParts.count == storageParts.count + 3,
           Array(cloudParts.prefix(storageParts.count)) == storageParts,
-          cloudParts[storageParts.count] == libraryID, cloudParts[storageParts.count + 1] == "FetchTickets",
+          cloudParts[storageParts.count + 1] == "FetchTickets",
           UUID(uuidString: cloudParts.last!)?.uuidString == cloudParts.last!,
           !(stageParts.count >= cloudParts.count && Array(stageParts.prefix(cloudParts.count)) == cloudParts) else {
-        throw fileEntryError("目标必须是当前归档库的私有文件取回入口。")
+        throw fileEntryError("目标必须是已连接归档库的私有文件取回入口。")
     }
+    let libraryID = cloudParts[storageParts.count]
+    try verifyConfiguredFetchLibrary(libraryID)
     var ids = Set<String>(), paths = Set<[String]>()
     for item in request.items {
         guard item.id.utf8.count == 64, item.id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),

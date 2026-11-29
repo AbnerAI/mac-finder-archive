@@ -221,15 +221,15 @@ private func confirmButtons(_ alert: NSAlert, action: String) {
 enum ReleaseAction { case cancel, changeRoot, release }
 
 func buildReleaseAlert(source: URL, root: URL, relative: String, cloudPath: String,
-                       preferenceNote: String?, existingArchive: Bool = false) -> NSAlert {
+                       preferenceNote: String?, existingArchive: Bool = false, providerName: String = "百度网盘") -> NSAlert {
     let title = existingArchive ? "再次归档并释放本地空间？" : "归档并释放本地空间？"
     let explanation = existingArchive
-        ? "编辑和新增的文件会保存到百度的「补充归档」，并保留在本机。原样且已关闭的文件通过校验后换回替身。"
-        : "整夹在百度校验通过后释放本地文件，并在原位置显示同名文件替身。子目录保留在原处。"
+        ? "编辑和新增的文件会保存到" + providerName + "的「补充归档」，并保留在本机。原样且已关闭的文件通过校验后换回替身。"
+        : "整夹在" + providerName + "校验通过后释放本地文件，并在原位置显示同名文件替身。子目录保留在原处。"
     let alert = prompt(title, explanation)
     let pane = TopDownView()
     let paths = pathBlock([("本地文件夹", source.path), (existingArchive ? "原归档根目录" : "本次根目录", root.path),
-                           ("恢复到", "所选的恢复位置 / " + relative), ("百度独立归档", cloudPath)],
+                           ("恢复到", "所选的恢复位置 / " + relative), ("独立归档", cloudPath)],
                           changeRootRow: existingArchive ? nil : 1)
     pane.addSubview(paths)
     var y = paths.frame.height + 10
@@ -237,11 +237,11 @@ func buildReleaseAlert(source: URL, root: URL, relative: String, cloudPath: Stri
         y += addPreferenceNote(note, to: pane, at: y) + 10
     }
     y += addNotice(to: pane, y: y, title: "同步盘可能将这次删除同步到云端",
-                   body: "请确认上方的百度独立归档位置在原同步盘的删除范围之外。", warning: true) + 7
+                   body: "请确认上方的独立归档位置在原同步盘的删除范围之外。", warning: true) + 7
     y += addNotice(to: pane, y: y, title: "隐藏项和临时文件留在本机",
                    body: "以点开头或被 Finder 隐藏的项目、Office 锁文件、未完成的下载和系统缓存都会跳过。", warning: false) + 7
     y += addNotice(to: pane, y: y, title: "双击替身，把文件取回原位置",
-                   body: "打开原文件夹，双击需要的文件。下载校验后，原位置会显示文件的真实大小。也可以从 Finder 的「百度归档」恢复。", warning: false) + 7
+                   body: "打开原文件夹，双击需要的文件。下载校验后，原位置会显示文件的真实大小。也可以从 Finder 的归档库恢复。", warning: false) + 7
     y += place(textLabel("恢复后的文件时间按恢复时间重建。含无法还原的权限、标签或资源叉时会保留原件。",
                          font: .systemFont(ofSize: 11.5), color: .secondaryLabelColor),
                in: pane, x: 2, y: y, width: paneWidth - 4)
@@ -252,9 +252,9 @@ func buildReleaseAlert(source: URL, root: URL, relative: String, cloudPath: Stri
 }
 
 func confirmRelease(source: URL, root: URL, relative: String, cloudPath: String,
-                    preferenceNote: String?, existingArchive: Bool = false) -> ReleaseAction {
+                    preferenceNote: String?, existingArchive: Bool = false, providerName: String = "百度网盘") -> ReleaseAction {
     let alert = buildReleaseAlert(source: source, root: root, relative: relative, cloudPath: cloudPath,
-                                  preferenceNote: preferenceNote, existingArchive: existingArchive)
+                                  preferenceNote: preferenceNote, existingArchive: existingArchive, providerName: providerName)
     alert.window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
     switch alert.runModal() {
@@ -437,7 +437,7 @@ func chooseSyncRootEdit(_ roots: [ReleaseRoot]) -> SyncRootEdit {
 }
 
 func buildRestoreAlert(destination: URL) -> NSAlert {
-    let alert = prompt("恢复整个文件夹？", "将从百度下载并校验整个归档，然后在目标位置重建文件和目录。")
+    let alert = prompt("恢复整个文件夹？", "将从所选归档库下载并校验文件，然后在目标位置重建文件和目录。")
     let pane = TopDownView()
     let paths = pathBlock([("恢复位置", destination.path)])
     pane.addSubview(paths)

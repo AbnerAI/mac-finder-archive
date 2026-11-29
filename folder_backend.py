@@ -7,6 +7,7 @@ import tempfile
 import time
 import unicodedata
 
+import colab_batch
 import file_metadata
 from cloud_proofs import ReadbackProofs, observation
 from link_targets import validate_links
@@ -239,7 +240,8 @@ class FolderLibrary:
         self.backend = backend
         self.id = backend.archive_id
         self.readbacks = ReadbackProofs(self.id, proof_directory, proof_key)
-        self.base = "MacArchiveLab/我的文件夹/" + self.id
+        self.prefix = getattr(backend, "base_prefix", "MacArchiveLab")
+        self.base = self.prefix + "/我的文件夹/" + self.id
         self.originals = self.base + "/原件"
         self.committed = self.base + "/归档信息/已归档"
         self.reserved = self.base + "/归档信息/准备"
@@ -319,11 +321,11 @@ class FolderLibrary:
             offset += len(rows)
 
     def ensure_parent(self, path):
-        # Do not depend on upload implicitly creating multiple missing ancestors.
+        # Check the exact spelling and type of each existing ancestor.
         # Keep the account root out of directory listings on first use.
         if not path.startswith(self.base + "/"):
             raise RequestError(422, "invalid_archive_path")
-        parent = "MacArchiveLab"
+        parent = self.prefix
         if parent not in self.prepared_dirs:
             try:
                 self.listing(parent)
@@ -340,25 +342,29 @@ class FolderLibrary:
                        for other, kind in entries.items()):
                     raise RequestError(409, "remote_name_conflict")
                 if name not in entries:
+                    # Colab's exclusive upload creates any missing parents inside
+                    # the same VM operation. This also allows the reservation to
+                    # be durable before creating the user's visible root.
+                    if hasattr(self.backend, "mkdir_many"):
+                        return
                     self.make_dir(child)
                 self.prepared_dirs.add(child)
             parent = child
 
     def upload(self, path, local, *, file_row=None):
         self.ensure_parent(path)
-        for delay in (2, 6, 15, None):
+        for attempt, delay in enumerate((2, 6, 15, None)):
             try:
                 result = self.backend.request("upload", [local, path])
             except RequestError as error:
                 if not error.uncertain_write:
                     raise
-                retry = (delay is not None and error.status == 502 and
-                         str(error) == "bdpan_failure_20013" and error.detail == "baidu_root_initialization")
+                retry = (delay is not None and error.status == 502 and str(error) == "bdpan_failure_20013"
+                         and (attempt == 0 or error.detail == "baidu_root_initialization"))
                 if retry:
                     time.sleep(delay)
-                # Reconcile every uncertain acknowledgement. Only the explicit
-                # root-initialization failure permits a resend, and only after a
-                # successful listing shows that the destination is unoccupied.
+                # A successful parent listing must show no matching destination
+                # before either the single 20013 retry or a later root-init retry.
                 try:
                     saved = self.verify_attempted_upload(path, local, file_row)
                 except RequestError as check:
@@ -507,6 +513,14 @@ class FolderLibrary:
             parent += "/" + name
         for reservation, claim, old in claims:
             self.publish_metadata(reservation, claim, old)
+        if hasattr(self.backend, "mkdir_many"):
+            # The runtime checks and creates all ancestors of each directory. Only
+            # create the visible tree after every immutable path claim succeeds.
+            directories = {self.reserved, self.catalog_dirs[tree.version], self.origin_dirs[tree.version],
+                           self.originals}
+            directories.update(self.originals + "/" + tree.paths[key]
+                               for key, row in tree.rows.items() if is_directory(row))
+            self.backend.mkdir_many(sorted(directories, key=lambda path: (path.count("/"), path)))
         self.draft = tree
         self.proof = hashlib.sha256(raw).hexdigest()
 
@@ -534,9 +548,23 @@ class FolderLibrary:
             return row["sha256"]
         return hashlib.sha256(row["symlinkTarget"].encode("utf-8")).hexdigest()
 
-    def check_file_versions(self, parent, rows, versions, expected_members=None):
+    def cloud_verification(self, files, directories=()):
+        if not hasattr(self.backend, "upload_batch"):
+            return set()
+        # A cached desktop mirror alone cannot authorize publication or release.
+        verifier = getattr(self.backend, "verify_cloud", None)
+        if verifier is None:
+            raise RequestError(503, "google_verification_unavailable")
+        verified = verifier(files, directories)
+        allowed = {path for path, _, _ in files}
+        if not isinstance(verified, set) or not verified <= allowed:
+            raise RequestError(502, "google_invalid_verification_receipt")
+        return verified
+
+    def check_file_versions(self, parent, rows, versions, expected_members=None, cloud_hashes=()):
         """Bracket body reads and receipt hits with independent online listings."""
         scanned = {}
+        baidu_receipts = not hasattr(self.backend, "upload_batch")
         for row in rows:
             name, size = row["name"], row["size"]
             path = parent + "/" + name
@@ -546,11 +574,11 @@ class FolderLibrary:
                 raise RequestError(409, "remote_file_changed")
             digest = self.file_digest(row)
             tag = (self.readbacks.tag(path, size, digest, version)
-                   if None not in version else None)
+                   if baidu_receipts and None not in version else None)
             known = tag is not None and self.readbacks.matches(path, tag)
-            empty = ("sha256" in row and size == 0 and digest == EMPTY_SHA256
+            empty = (baidu_receipts and "sha256" in row and size == 0 and digest == EMPTY_SHA256
                      and version[2] == 0 and version[0] is not None)
-            if not known and not empty:
+            if not known and not empty and path not in cloud_hashes:
                 with tempfile.TemporaryDirectory(dir=self.backend.temp) as temp:
                     self.verify_file(row, path, Path(temp) / "check")
             scanned[name] = None if known else tag
@@ -579,6 +607,9 @@ class FolderLibrary:
             with file.open("xb") as dest:
                 if copy_body(source, dest, length) != item["sha256"]:
                     raise RequestError(422, "source_changed")
+            if hasattr(self.backend, "upload_batch"):
+                self.backend.upload_batch([(path, file, item["sha256"])])
+                return
             # Reuse identical contents on retry; never opt into overwriting.
             parent, _, name = path.rpartition("/")
             versions = {}
@@ -600,6 +631,49 @@ class FolderLibrary:
             # performs the complete readback before publishing the catalog.
             if None not in version or (length == 0 and version[2] == 0 and version[0] is not None):
                 self.check_file_versions(parent, [item], versions)
+
+    def put_batch(self, root_id, proof, source, length):
+        tree = self.active(proof)
+        if tree.root["id"] != root_id:
+            raise RequestError(409, "stale_archive_draft")
+        if not hasattr(self.backend, "upload_batch"):
+            raise RequestError(405, "batch_unsupported")
+        header = source.read(colab_batch.HEADER.size)
+        if len(header) != colab_batch.HEADER.size:
+            raise RequestError(400, "short_request")
+        magic, count = colab_batch.HEADER.unpack(header)
+        overhead = colab_batch.HEADER.size + colab_batch.ENTRY.size * count
+        if (magic != colab_batch.MAGIC or not 1 <= count <= colab_batch.MAX_COUNT
+                or not 0 <= length - overhead <= colab_batch.MAX_DATA):
+            raise RequestError(422, "invalid_batch_length")
+        remaining = length - overhead
+        seen = set()
+        entries = []
+        with tempfile.TemporaryDirectory(dir=self.backend.temp) as scratch:
+            for _ in range(count):
+                frame = source.read(colab_batch.ENTRY.size)
+                if len(frame) != colab_batch.ENTRY.size:
+                    raise RequestError(400, "short_request")
+                encoded_id, size = colab_batch.ENTRY.unpack(frame)
+                if not re.fullmatch(rb"[0-9a-f]{64}", encoded_id):
+                    raise RequestError(422, "invalid_archive_file")
+                node_id = encoded_id.decode("ascii")
+                item = tree.rows.get(node_id)
+                if (node_id in seen or not item or "sha256" not in item
+                        or size != item["size"] or size > remaining):
+                    raise RequestError(422, "invalid_archive_file")
+                seen.add(node_id)
+                remaining -= size
+                local = Path(scratch) / node_id
+                with local.open("xb") as target:
+                    if copy_body(source, target, size) != item["sha256"]:
+                        raise RequestError(422, "source_changed")
+                entries.append((self.originals + "/" + tree.paths[node_id], local, item["sha256"]))
+            if remaining:
+                raise RequestError(422, "invalid_batch_length")
+            # The adapter creates new files exclusively, and independently reads
+            # the Mac Drive replica before accepting new or previously existing data.
+            self.backend.upload_batch(entries)
 
     def directory_exists(self, path):
         parent, _, name = path.rpartition("/")
@@ -757,6 +831,18 @@ class FolderLibrary:
         raw.extend(b"]")
         return bytes(raw)
 
+    def verify_recovery_metadata(self, tree, origin):
+        if not hasattr(self.backend, "upload_batch"):
+            return
+        root_id = tree.root["id"]
+        digest = hashlib.sha256(tree.raw).hexdigest()
+        saved = origin_bytes(dict(origin, catalogSHA256=digest))
+        catalog_path = self.catalog_dirs[tree.version] + "/" + root_id + ".json"
+        origin_path = self.origin_dirs[tree.version] + "/" + root_id + ".json"
+        # Both byte strings have already been read through the independent Mac replica.
+        self.cloud_verification([(catalog_path, digest, len(tree.raw)),
+                                 (origin_path, hashlib.sha256(saved).hexdigest(), len(saved))])
+
     def recovery_info(self, root_id, *, verify_files=False, file_ids=None):
         tree = self.published_tree(root_id)
         if verify_files:
@@ -770,13 +856,18 @@ class FolderLibrary:
                     raise RequestError(404, "unknown_archive_file")
                 parent = (self.originals + "/" + tree.paths[item]).rpartition("/")[0]
                 by_parent.setdefault(parent, []).append(row)
+            live = self.cloud_verification([(parent + "/" + row["name"], self.file_digest(row), row["size"])
+                                            for parent, rows in by_parent.items() for row in rows], list(by_parent))
             for parent, rows in by_parent.items():
                 versions = {}
                 members = self.listing(parent, versions=versions)
                 if any(members.get(row["name"]) is not False for row in rows):
                     raise RequestError(409, "remote_file_changed")
-                self.check_file_versions(parent, rows, versions)
-        return {"origin": self.origin(root_id, expected_tree=tree),
+                self.check_file_versions(parent, rows, versions, cloud_hashes=live)
+        origin = self.origin(root_id, expected_tree=tree)
+        if verify_files or file_ids is not None:
+            self.verify_recovery_metadata(tree, origin)
+        return {"origin": origin,
                 "catalogSHA256": hashlib.sha256(tree.raw).hexdigest()}
 
     def bind_origin(self, root_id, proof, raw, *, verify_contents=True):
@@ -795,11 +886,22 @@ class FolderLibrary:
             self.verify_published_contents(tree)
         if self.origin(root_id, expected_tree=tree) != doc:
             raise RequestError(409, "origin_conflict")
+        self.verify_recovery_metadata(tree, doc)
 
     def verify_published_contents(self, tree):
         # This pass is strictly read-only. An acknowledged mkdir or upload does
         # not prove an empty directory or the bytes still exist in the published tree.
         self.check_root_path(tree)
+        live = set()
+        if hasattr(self.backend, "upload_batch"):
+            files, directories = [], []
+            for key, row in tree.rows.items():
+                path = self.originals + "/" + tree.paths[key]
+                if is_directory(row):
+                    directories.append(path)
+                else:
+                    files.append((path, self.file_digest(row), row["size"]))
+            live = self.cloud_verification(files, directories)
         for node_id, row in tree.rows.items():
             if not is_directory(row):
                 continue
@@ -810,7 +912,7 @@ class FolderLibrary:
             if self.listing(path, versions=versions) != expected:
                 raise RequestError(409, "remote_directory_changed")
             self.check_file_versions(path, (c for c in children if not is_directory(c)),
-                                     versions, expected)
+                                     versions, expected, cloud_hashes=live)
 
     def open_file(self, node_id, target):
         if self.recovery_tree is not None and node_id in self.recovery_tree.rows:

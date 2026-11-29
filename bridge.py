@@ -21,6 +21,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import bdpan_queue
+import colab_batch
 from folder_backend import FolderLibrary, MAX_CATALOG, MAX_ORIGIN, RequestError, origin_bytes, unique_keys
 
 
@@ -162,6 +163,16 @@ class Baidu:
             error = RequestError(502, "bdpan_failure" + ("_" + code if code else ""))
             if "初始化" in reason and "根目录" in reason:
                 error.detail = "baidu_root_initialization"
+            elif op == "upload" and code == "20013":
+                stages = (
+                    ("baidu_upload_precreate", r"scene: precreate:|upload precreate:"),
+                    ("baidu_upload_slice", r"scene: slice upload part [0-9]+:|upload slice:"),
+                    ("baidu_upload_create", r"scene: create file:|upload create:"),
+                )
+                for detail, marker in stages:
+                    if re.search(r"(?:^|:\s*)(?:" + marker + r")", reason):
+                        error.detail = detail
+                        break
             raise error
         return payload
 
@@ -228,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_payload(200, response, keep=True, read_nonce=self.server.issue_read_nonce())
             return
         self.authorize(writing)
-        endpoint = re.fullmatch(r"/v2/(draft|files|commit|origins|copy-origin|trees|verified|restore-info)/([0-9a-f]{64})", self.path)
+        endpoint = re.fullmatch(r"/v2/(draft|files|batch|commit|origins|copy-origin|trees|verified|restore-info)/([0-9a-f]{64})", self.path)
         library = self.server.folders if writing else self.server.reader
         if not writing:
             subset = re.fullmatch(r"/v2/verified-files/([0-9a-f]{64})/([0-9a-f]{64}(?:,[0-9a-f]{64}){0,127})", self.path)
@@ -299,7 +310,11 @@ class Handler(BaseHTTPRequestHandler):
                 header = self.headers.get_all("X-Archive-Draft", [])
                 if len(header) != 1 or not re.fullmatch(r"[0-9a-f]{64}", header[0]):
                     raise RequestError(409, "stale_archive_draft")
-                if route == "commit":
+                if route == "batch":
+                    if not colab_batch.HEADER.size < length <= colab_batch.MAX_REQUEST:
+                        raise RequestError(413, "invalid_batch_length")
+                    library.put_batch(key, header[0], self.rfile, length)
+                elif route == "commit":
                     if length:
                         raise RequestError(400, "unexpected_body")
                     library.commit(key, header[0])
@@ -324,7 +339,7 @@ class Handler(BaseHTTPRequestHandler):
         except RequestError as exc:
             status, body, content_type = exc.status, str(exc).encode(), "text/plain"
             vendor = re.fullmatch(r"bdpan_failure_(-?\d{1,10})", str(exc))
-            endpoint = re.fullmatch(r"/v2/(draft|files|commit|origins|copy-origin|trees|verified|restore-info)/[0-9a-f]{64}|/v2/(?:manifest|origins)\.json", self.path)
+            endpoint = re.fullmatch(r"/v2/(draft|files|batch|commit|origins|copy-origin|trees|verified|restore-info)/[0-9a-f]{64}|/v2/(?:manifest|origins)\.json", self.path)
             if vendor and endpoint and exc.operation in ("ls", "download", "mkdir", "upload"):
                 stage = endpoint.group(1) or "catalog"
                 reason = "bdpan_" + ("origins" if stage == "copy-origin" else stage) + "_" + exc.operation + "_" + vendor.group(1)
@@ -419,8 +434,16 @@ def start_bridge(backend, archive_id, args):
                 raise ValueError("持久配对目录需要由当前用户拥有且权限为 0700。")
             fcntl.flock(directory, fcntl.LOCK_EX)
             old = stable_pair(args.pairing, archive_id)
+        provider = "googleDrive" if hasattr(backend, "upload_batch") else "baidu"
+        if old and old.get("provider", "baidu") != provider:
+            raise ValueError("此归档库已配对到另一个网盘，请为新网盘使用独立归档库。")
         server = Bridge(("127.0.0.1", old["port"] if old else 0), Handler)
         pair = old or {"port": server.server_port, "archiveID": archive_id, "token": secrets.token_hex(32)}
+        if provider == "googleDrive":
+            mirror = str(args.google_mirror.resolve())
+            if old and old.get("googleMirror") != mirror:
+                raise ValueError("本机配对使用另一处 Google Drive 镜像，请核对所选帐号和目录。")
+            pair.update(provider=provider, googleMirror=mirror)
         server.backend = backend
         proof_args = {}
         if args.reuse_pairing:
@@ -448,15 +471,36 @@ def start_bridge(backend, archive_id, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bdpan", required=True, type=Path)
+    providers = parser.add_mutually_exclusive_group(required=True)
+    providers.add_argument("--bdpan", type=Path)
+    providers.add_argument("--colab", type=Path)
+    parser.add_argument("--colab-session")
+    parser.add_argument("--colab-config", type=Path)
+    parser.add_argument("--google-mirror", type=Path)
+    parser.add_argument("--google-rclone", type=Path)
+    parser.add_argument("--google-remote")
     parser.add_argument("--pairing", required=True, type=Path, help="新的本机配对文件")
     parser.add_argument("--reuse-pairing", action="store_true", help="复用此库的本机私有配对与端口")
     parser.add_argument("--ready-file", type=Path, help="本次启动后新建的就绪标记")
     parser.add_argument("--archive-id", type=uuid.UUID, help="在另一台 Mac 取回时复用同一归档 ID")
     args = parser.parse_args()
+    if args.colab and (not args.colab_session or not args.google_mirror):
+        parser.error("--colab 需要 --colab-session 和 --google-mirror。")
+    if bool(args.google_rclone) != bool(args.google_remote):
+        parser.error("--google-rclone 和 --google-remote 需要一起指定。")
+    if args.bdpan and any((args.colab_session, args.colab_config, args.google_mirror, args.google_rclone, args.google_remote)):
+        parser.error("Google Drive 连接参数只能与 --colab 一起使用。")
     archive_id = str(args.archive_id or uuid.uuid4())
     with tempfile.TemporaryDirectory(prefix="mac-archive-bridge-") as temp:
-        backend = Baidu(args.bdpan, Path(temp), archive_id)
+        if args.colab:
+            from google_colab import GoogleColab
+            backend = GoogleColab(args.colab, Path(temp), archive_id, args.colab_session,
+                                  args.google_mirror, config=args.colab_config)
+            if args.google_rclone:
+                from google_colab import GoogleRcloneVerifier
+                backend.native_verifier = GoogleRcloneVerifier(args.google_rclone, args.google_remote, archive_id)
+        else:
+            backend = Baidu(args.bdpan, Path(temp), archive_id)
         with start_bridge(backend, archive_id, args) as server:
             print("ready", archive_id, flush=True)
             server.serve_forever()

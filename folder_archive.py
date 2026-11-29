@@ -18,6 +18,7 @@ import sys
 import unicodedata
 import uuid
 
+import colab_batch
 import file_metadata
 from link_targets import validate_links
 
@@ -43,7 +44,28 @@ class ArchiveError(Exception):
     retryable = False
 
 
+class ArchivePaused(Exception):
+    """An explicit user pause acknowledged outside a local release transaction."""
+
+
+def check_pause(path):
+    if path is not None:
+        if not path.is_absolute():
+            raise ArchiveError('暂停标记需要使用绝对路径。')
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return
+        raise ArchivePaused()
+
+
 class TransferError(ArchiveError):
+    upload_stages = {
+        'baidu_upload_precreate': '预上传',
+        'baidu_upload_slice': '分片传输',
+        'baidu_upload_create': '提交云端文件',
+    }
+
     def __init__(self, status, reason, item_id, detail=None):
         self.item_id = item_id
         self.retryable = reason != "bdpan_authorization_required" and (status in (429, 503, 504) or
@@ -51,6 +73,9 @@ class TransferError(ArchiveError):
         if detail == 'baidu_root_initialization' and re.fullmatch(r'bdpan_[a-z_]+_20013', reason):
             super().__init__('百度工具初始化网盘应用根目录失败（百度错误码 20013）。'
                              '请稍后重试；如果持续出现，请检查 bdpan 的账号授权和应用目录是否可访问。')
+        elif detail in self.upload_stages and re.fullmatch(r'bdpan_[a-z_]+_upload_20013', reason):
+            super().__init__('百度网盘在' + self.upload_stages[detail] + '阶段拒绝了上传（百度错误码 20013）。'
+                             '再次归档同一文件夹时，程序会核验云端已有副本。')
         else:
             super().__init__(self.describe(status, reason))
 
@@ -58,6 +83,14 @@ class TransferError(ArchiveError):
     def describe(status, reason):
         if reason == 'bdpan_authorization_required':
             return '请重新登录百度网盘，再归档这个文件夹。'
+        if reason.startswith(('colab_', 'google_')):
+            if 'authoriz' in reason or 'login' in reason:
+                return '请检查 Colab CLI 和本机 Google Drive 的登录后重试。'
+            if 'mirror' in reason:
+                return 'Google Drive 本机视图尚未确认云端副本，请检查 Drive 同步后重试。'
+            if status == 409:
+                return 'Google Drive 已有同名项目或内容发生变化，已保留原件。'
+            return 'Google Drive 归档操作未完成（' + reason + '），请检查 Colab 会话和网盘连接。'
         if reason == 'origin_conflict':
             return '该归档已绑定另一条恢复路径。原有绑定和本地文件已保留。'
         if reason == 'origin_missing':
@@ -187,7 +220,7 @@ class FolderSnapshot:
     """Directory-descriptor-relative traversal never follows a replaced child symlink."""
 
     def __init__(self, selected, directory_fd, archive_id, *, relative_path=None, source_root_name=None,
-                 source_root_subpath=None, skip_hidden=False):
+                 source_root_subpath=None, skip_hidden=False, pause_file=None):
         if skip_hidden and (selected.name.startswith('.') or getattr(os.fstat(directory_fd), 'st_flags', 0) & stat.UF_HIDDEN
                             or selected.suffix.casefold() == '.download'):
             raise ArchiveError('请选择正常的文件夹。隐藏文件夹及未下载完成的目录会跳过。')
@@ -219,7 +252,7 @@ class FolderSnapshot:
         self.files = []
         self.links = {}
         self.device = os.fstat(directory_fd).st_dev
-        self.visit(directory_fd, (selected.name,), None, True)
+        self.visit(directory_fd, (selected.name,), None, True, pause_file)
         try:
             validate_links(self.nodes)
         except ValueError as exc:
@@ -289,7 +322,8 @@ class FolderSnapshot:
         elif self.links.get(parts) != target:
             raise ArchiveError('符号链接在归档过程中改变了目标：' + '/'.join(parts))
 
-    def visit(self, fd, parts, parent_id, initial):
+    def visit(self, fd, parts, parent_id, initial, pause_file=None):
+        check_pause(pause_file)
         display = '/'.join(parts)
         info = os.fstat(fd)
         stamp = self.stamp(info)
@@ -303,6 +337,7 @@ class FolderSnapshot:
                 raise ArchiveError('目录成员在归档期间有变化：' + display)
             keys = set()
             for name in names:
+                check_pause(pause_file)
                 validate_name(name)
                 key = portable_key(name)
                 if key in keys:
@@ -328,7 +363,7 @@ class FolderSnapshot:
                 with open_at(name, flags, fd) as child:
                     if fingerprint(os.fstat(child)) != fingerprint(entry):
                         raise ArchiveError('目录项在读取前发生变化：' + '/'.join(child_parts))
-                    self.visit(child, child_parts, node_id, initial)
+                    self.visit(child, child_parts, node_id, initial, pause_file)
             if names != self.names(fd):
                 raise ArchiveError('目录成员在读取时发生变化：' + display)
         elif stat.S_ISREG(info.st_mode):
@@ -348,7 +383,7 @@ class FolderSnapshot:
                     node['extendedAttributes'] = attributes
                 digest = hashlib.sha256()
                 for _ in file_chunks(fd, info.st_size, digest):
-                    pass
+                    check_pause(pause_file)
                 node['sha256'] = digest.hexdigest()
                 self.files.append((parts, node))
             elif attributes != self.nodes[display].get('extendedAttributes', {}):
@@ -372,12 +407,13 @@ class FolderSnapshot:
                 raise ArchiveError('源文件在上传前发生变化：' + '/'.join(parts))
             yield fd
 
-    def verify(self):
+    def verify(self, *, pause_file=None):
         if self.stamp(self.selected.lstat()) != self.stamps[(self.selected.name,)]:
             raise ArchiveError('所选文件夹位置或内容有变动，请重新选择。')
-        self.visit(self.root, (self.selected.name,), None, False)
+        self.visit(self.root, (self.selected.name,), None, False, pause_file)
 
-    def upload(self, client, progress=None, relative_path=None, *, keep_original=False, private_permissions=True):
+    def upload(self, client, progress=None, relative_path=None, *, keep_original=False, private_permissions=True,
+               pause_file=None):
         if not private_permissions and any('permissions' in node for _, node in self.files):
             raise ArchiveError('有文件需要保留原有读写权限，请更新配套「百度归档」扩展后重试。')
         record = {'version': 2, 'archiveID': self.archive_id, 'items': list(self.nodes.values())}
@@ -391,11 +427,12 @@ class FolderSnapshot:
                              separators=(',', ':')).encode('utf-8')
         if len(encoded) > MAX_MANIFEST:
             raise ArchiveError('目录清单超过 16 MiB，请分开归档。')
-        self.verify()
+        self.verify(pause_file=pause_file)
         root_id = self.nodes[self.selected.name]['id']
         draft = hashlib.sha256(encoded).hexdigest()
 
         def send(kind, node_id, display, body, length):
+            check_pause(pause_file)
             try:
                 client.put(kind + '/' + node_id, body, length, draft)
             except ArchiveError as exc:
@@ -403,7 +440,7 @@ class FolderSnapshot:
                     display = next((path for path, node in self.nodes.items()
                                     if node['id'] == exc.item_id), display)
                 stage = {'draft': '核对归档目录', 'files': '传送并校验文件',
-                         'commit': '核验并发布归档'}[kind]
+                         'batch': '批量传送并校验文件', 'commit': '核验并发布归档'}[kind]
                 error = ArchiveError(stage + '「' + display + '」时出错。' + str(exc))
                 error.retryable = exc.retryable
                 raise error from None
@@ -412,22 +449,55 @@ class FolderSnapshot:
         if progress:
             progress('正在核对云端目录', 0, total)
         send('draft', root_id, self.selected.name, encoded, len(encoded))
-        for index, (parts, node) in enumerate(self.files):
-            if progress:
-                progress('正在传送或核验 ' + '/'.join(parts), index, total)
+        def checked_body(parts, node):
+            check_pause(pause_file)
             with self.open_file(parts) as fd:
                 digest = hashlib.sha256()
-                body = file_chunks(fd, node['size'], digest)
-                send('files', node['id'], '/'.join(parts), body, node['size'])
+                for block in file_chunks(fd, node['size'], digest):
+                    check_pause(pause_file)
+                    yield block
                 if digest.hexdigest() != node['sha256'] or fingerprint(os.fstat(fd)) != self.stamps[parts]:
                     raise ArchiveError('源文件在上传时发生变化：' + '/'.join(parts))
+
+        def batch_body(group):
+            yield colab_batch.HEADER.pack(colab_batch.MAGIC, len(group))
+            for parts, node in group:
+                yield colab_batch.ENTRY.pack(node['id'].encode('ascii'), node['size'])
+                yield from checked_body(parts, node)
+
+        if getattr(client, 'parallel_colab', False):
+            uploaded = 0
+            for group in colab_batch.groups(self.files):
+                first_parts, first = group[0]
+                if progress:
+                    progress('正在通过 Colab 上传 ' + '/'.join(first_parts) +
+                             (' 等 ' + str(len(group)) + ' 个文件' if len(group) > 1 else ''), uploaded, total)
+                if first['size'] > colab_batch.MAX_DATA:
+                    send('files', first['id'], '/'.join(first_parts), checked_body(first_parts, first), first['size'])
+                else:
+                    length = colab_batch.HEADER.size + sum(colab_batch.ENTRY.size + row['size'] for _, row in group)
+                    send('batch', root_id, '/'.join(first_parts), batch_body(group), length)
+                uploaded += len(group)
+                check_pause(pause_file)
+        else:
+            for index, (parts, node) in enumerate(self.files):
+                if progress:
+                    progress('正在传送或核验 ' + '/'.join(parts), index, total)
+                with self.open_file(parts) as fd:
+                    digest = hashlib.sha256()
+                    body = file_chunks(fd, node['size'], digest)
+                    send('files', node['id'], '/'.join(parts), body, node['size'])
+                    if digest.hexdigest() != node['sha256'] or fingerprint(os.fstat(fd)) != self.stamps[parts]:
+                        raise ArchiveError('源文件在上传时发生变化：' + '/'.join(parts))
+                check_pause(pause_file)
         if progress:
             progress('正在复核全部内容并发布目录', total, total)
-        self.verify()
+        self.verify(pause_file=pause_file)
         send('commit', root_id, self.selected.name, b'', 0)
         if relative_path is not None:
             if progress:
-                progress('正在核对恢复路径' if keep_original else '正在核对百度文件版本和恢复路径', total, total)
+                provider = 'Google Drive' if getattr(client, 'parallel_colab', False) else '百度'
+                progress('正在核对恢复路径' if keep_original else '正在核对' + provider + '文件版本和恢复路径', total, total)
             origin = {'version': 1, 'archiveID': self.archive_id, 'rootID': root_id,
                       'relativePath': list(relative_path)}
             if self.relative_path:
@@ -436,6 +506,7 @@ class FolderSnapshot:
                     origin['sourceRootSubpath'] = self.source_root_subpath
             payload = json.dumps(origin, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             route = 'copy-origin/' if keep_original else 'origins/'
+            check_pause(pause_file)
             client.put(route + root_id, payload, len(payload), draft)
         receipt = {'rootID': root_id, 'name': self.selected.name, 'files': len(self.files),
                    'folders': len(self.members), 'bytes': sum(node['size'] for _, node in self.files)}
@@ -465,6 +536,7 @@ def read_pairing(path):
 class BridgeClient:
     def __init__(self, pairing):
         self.pairing = pairing
+        self.parallel_colab = pairing.get('provider') == 'googleDrive'
         self.read_token = hashlib.sha256(('read:' + pairing['token']).encode('ascii')).hexdigest()
 
     def verify_listener(self, conn):
@@ -493,7 +565,8 @@ class BridgeClient:
             raise TransferError(response.status, reason, response.getheader('X-Archive-Item-ID'),
                                 response.getheader('X-Archive-Error-Detail'))
         except (http.client.HTTPException, ConnectionError, socket.timeout):
-            error = ArchiveError('本机归档连接中断，请检查应用和百度连接后重试。')
+            error = ArchiveError('本机归档连接中断，请检查应用和 Google Drive 连接后重试。' if self.parallel_colab
+                                 else '本机归档连接中断，请检查应用和百度连接后重试。')
             error.retryable = True
             raise error from None
         finally:
@@ -523,7 +596,14 @@ def native_alias_preparer(helper, pairing_path):
 
 def archive_folder(selected, pairing, progress=None, *, sync_root=None, origin_root=None, expected_identity=None,
                    root_identity=None, journal=None, relative_layout=False, source_root_name=None,
-                   source_root_subpath=None, prepare_alias=None, skip_hidden=False, private_permissions=True):
+                   source_root_subpath=None, prepare_alias=None, skip_hidden=False, private_permissions=True,
+                   pause_file=None):
+    check_pause(pause_file)
+    if pairing.get('provider') == 'googleDrive' and pairing.get('googleMirror'):
+        mirror = Path(pairing['googleMirror']).resolve()
+        source = selected.resolve()
+        if source == mirror or mirror in source.parents or source in mirror.parents:
+            raise ArchiveError('所选文件夹与正在使用的 Google Drive 归档镜像重叠，请选择其他文件夹。')
     if not selected.is_absolute() or not selected.name or any(p == '..' for p in selected.parts):
         raise ArchiveError('请在 Finder 中选择一个文件夹。')
     validate_name(selected.name)
@@ -541,8 +621,9 @@ def archive_folder(selected, pairing, progress=None, *, sync_root=None, origin_r
         if relative_layout:
             raise ArchiveError('按根目录相对路径归档需要已确认的根目录。')
         with open_at(selected, READ_DIR) as fd:
-            snapshot = FolderSnapshot(selected, fd, pairing['archiveID'], skip_hidden=skip_hidden)
-            return snapshot.upload(BridgeClient(pairing), progress, private_permissions=private_permissions)
+            snapshot = FolderSnapshot(selected, fd, pairing['archiveID'], skip_hidden=skip_hidden, pause_file=pause_file)
+            return snapshot.upload(BridgeClient(pairing), progress, private_permissions=private_permissions,
+                                   pause_file=pause_file)
 
     from folder_restore import ArchiveReader, checked_root, decode_origin, directory_at, identity, valid_relative
     try:
@@ -559,9 +640,9 @@ def archive_folder(selected, pairing, progress=None, *, sync_root=None, origin_r
                 raise ArchiveError('所选文件夹已被替换，请重新选择。')
             snap = FolderSnapshot(selected, fd, pairing['archiveID'], relative_path=layout,
                                   source_root_name=source_root_name, source_root_subpath=source_root_subpath,
-                                  skip_hidden=skip_hidden)
+                                  skip_hidden=skip_hidden, pause_file=pause_file)
             return snap.upload(BridgeClient(pairing), progress, relative_path=relative, keep_original=True,
-                               private_permissions=private_permissions)
+                               private_permissions=private_permissions, pause_file=pause_file)
 
     from release_local import check_releasable, recover_release, release_verified
     if journal is None:
@@ -572,17 +653,22 @@ def archive_folder(selected, pairing, progress=None, *, sync_root=None, origin_r
             any(selected == path or selected in path.parents for path in protected)):
         raise ArchiveError('该目录包含系统、归档程序或任务记录，请选择要归档的子文件夹。')
     def confirm_cleanup(catalog_digest, root_id, saved_path):
+        check_pause(pause_file)
         data = ArchiveReader(pairing).metadata('verified/' + root_id)
         try:
             from folder_backend import unique_keys
             proof = json.loads(data, object_pairs_hook=unique_keys)
-            return (proof['catalogSHA256'] == catalog_digest and
-                    decode_origin(proof['origin'], pairing['archiveID'], root_id) == saved_path)
+            matches = (proof['catalogSHA256'] == catalog_digest and
+                       decode_origin(proof['origin'], pairing['archiveID'], root_id) == saved_path)
         except (KeyError, TypeError, ValueError) as exc:
             raise ArchiveError('百度校验回执无效，已暂停清理。') from exc
+        if matches:
+            check_pause(pause_file)
+        return matches
 
     with checked_root(sync_root, root_identity) as root:
         remote_path = '/'.join((*prefix, *relative)) if relative_layout else selected.name
+        check_pause(pause_file)
         recovered = recover_release(selected, journal, expected_identity=expected_identity,
                                     archive_id=pairing['archiveID'], mapping=relative, authorize_resume=confirm_cleanup,
                                     expected_root_id=hashlib.sha256(remote_path.encode('utf-8')).hexdigest(),
@@ -600,7 +686,7 @@ def archive_folder(selected, pairing, progress=None, *, sync_root=None, origin_r
                 ensure_entry_vacant(fd)
             snap = FolderSnapshot(selected, fd, pairing['archiveID'], relative_path=layout,
                                   source_root_name=source_root_name, source_root_subpath=source_root_subpath,
-                                  skip_hidden=skip_hidden)
+                                  skip_hidden=skip_hidden, pause_file=pause_file)
             marker = '/macarchivelab/我的文件夹/' + pairing['archiveID'] + '/'
             if (marker in portable_key(str(selected) + '/') or any(
                     node['name'].casefold() == pairing['archiveID'] and
@@ -608,13 +694,15 @@ def archive_folder(selected, pairing, progress=None, *, sync_root=None, origin_r
                     for path, node in snap.nodes.items())):
                 raise ArchiveError('所选位置与当前百度归档库重叠，已取消释放。')
             check_releasable(snap)
-            snap.upload(BridgeClient(pairing), progress, relative_path=relative, private_permissions=private_permissions)
+            snap.upload(BridgeClient(pairing), progress, relative_path=relative, private_permissions=private_permissions,
+                        pause_file=pause_file)
             with checked_root(sync_root, root_identity) as current_root, directory_at(current_root, relative) as current:
                 if identity(current) != expected_identity:
                     raise ArchiveError('来源目录关系已经变化，已取消释放。')
                 if progress:
                     progress('云端整夹已校验，正在复核并释放本地副本', len(snap.files), len(snap.files))
-                return release_verified(snap, journal, mapping=relative, prepare_alias=prepare_alias)
+                check_pause(pause_file)
+                return release_verified(snap, journal, mapping=relative, prepare_alias=prepare_alias, pause_file=pause_file)
 
 
 def main():
@@ -622,6 +710,8 @@ def main():
     parser.add_argument('--pairing', type=Path, required=True)
     parser.add_argument('--folder', type=Path, required=True)
     parser.add_argument('--progress-file', type=Path)
+    parser.add_argument('--parallel-colab', action='store_true')
+    parser.add_argument('--pause-file', type=Path)
     parser.add_argument('--release', action='store_true')
     parser.add_argument('--private-permissions', action='store_true')
     parser.add_argument('--skip-hidden', action='store_true', help='跳过隐藏项和常见临时文件；释放时保留目录和归档入口。')
@@ -667,17 +757,23 @@ def main():
         temp.write_text(json.dumps(info, ensure_ascii=False), encoding='utf-8')
         os.replace(temp, path)
     try:
+        check_pause(args.pause_file)
         if args.progress_file:
             report('正在扫描源文件夹', 0, 0)
-        result = archive_folder(args.folder, read_pairing(args.pairing), report if args.progress_file else None,
+        pairing = read_pairing(args.pairing)
+        if args.parallel_colab and pairing.get('provider') != 'googleDrive':
+            raise ArchiveError('选定的归档库未连接 Google Drive。')
+        result = archive_folder(args.folder, pairing, report if args.progress_file else None,
                                 sync_root=args.sync_root, origin_root=args.origin_root,
                                 expected_identity=(args.expected_device, args.expected_inode),
                                 root_identity=(args.root_device, args.root_inode), journal=args.release_journal,
                                 relative_layout=args.relative_layout, source_root_name=args.source_root_name,
                                 source_root_subpath=args.source_root_subpath, skip_hidden=args.skip_hidden,
-                                private_permissions=args.private_permissions,
+                                private_permissions=args.private_permissions, pause_file=args.pause_file,
                                 prepare_alias=native_alias_preparer(args.alias_helper, args.pairing)
                                 if args.alias_helper is not None else None)
+    except ArchivePaused:
+        return 76
     except (ArchiveError, OSError) as exc:
         print(str(exc) + ('' if args.release else ' 原文件夹已保留。'), file=sys.stderr)
         return 75 if getattr(exc, 'retryable', False) else 1
