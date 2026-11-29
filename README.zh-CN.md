@@ -14,14 +14,20 @@
 
 ## 安装
 
-### 1. 准备环境
+### Intel 免编译预览版
+
+在运行 macOS 15 或更新版本的 Intel Mac 上，解压 `mac-finder-archive-0.6.15-intel-preview.zip`，按包里的 `INSTALL.txt` 安装两个已编译的应用，再准备 Python 和百度授权。预览版使用临时签名，首次可能需要在「隐私与安全性」分别放行两个应用。另一台 Mac 上的安装和启用文件提供程序流程尚待验证。
+
+### 从源码构建
+
+#### 1. 准备环境
 
 - **Intel Mac，macOS 15 或更新版本。** Apple 芯片上的完整流程尚未验证。
 - **Python 3.9 或更新版本。** 应用依次查找 `/usr/local/bin/python3`、`/opt/homebrew/bin/python3` 和 `/usr/bin/python3`。如果终端能执行 `python3`、应用却提示找不到，请核对 Python 的安装路径和版本。[Python 的 macOS 安装说明](https://docs.python.org/3/using/mac.html)
 - **Apple 命令行工具及 macOS 15 或更新版本的 SDK。** 运行 `xcrun --sdk macosx --show-sdk-version` 检查工具链。可用 `xcode-select --install` 安装命令行工具，或通过 `DEVELOPER_DIR` 指定含有所需 SDK 的 Xcode。[Apple 命令行工具安装说明](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools)
 - **百度官方 bdpan 3.9.0 Intel macOS 版（`darwin-amd64`）。** CLI 由百度另行提供。
 
-### 2. 安装并授权 bdpan
+#### 2. 安装并授权 bdpan
 
 下载并解压指定的 Intel 版本。压缩包内的可执行文件是 `bdpan/bdpan`。保留解压目录，连接归档库时需要选中这个文件。[百度官方 bdpan 3.9.0 Intel 下载](https://issuecdn.baidupcs.com/issue/netdisk/ai-bdpan/mac-intel/3.9.0/bdpan-3.9.0-darwin-amd64.tar.gz)
 
@@ -41,7 +47,7 @@ PATH="$bdpan_dir:$PATH" bash scripts/login.sh
 
 如果脚本提示需要确认，阅读百度的授权说明后，运行 `PATH="$bdpan_dir:$PATH" bash scripts/login.sh --confirmed`。用自己的百度账号打开脚本返回的官方页面完成授权，然后继续连接归档库。[百度官方授权说明](https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/reference/authentication.md)
 
-### 3. 构建并安装两个应用
+#### 3. 构建并安装两个应用
 
 从 GitHub 下载或克隆源码，在项目根目录运行以下命令。
 
@@ -54,7 +60,7 @@ python3 -B build-provider.py --local-trial --output-dir dist
 
 两项构建均使用本机签名，适合在生成它们的 Mac 上使用。跨机器的公证安装包尚未验证。若 macOS 阻止打开，请核实应用来自刚才的本机构建，再按 Apple 的单应用放行说明处理。[Apple 的打开应用说明](https://support.apple.com/en-us/102445)
 
-### 4. 连接归档库
+#### 4. 连接归档库
 
 1. 打开 **百度文件夹归档.app**。从菜单栏「归档」打开归档管理窗口，点「连接归档库…」。
 2. 选择已经完成授权的 `bdpan` 可执行文件。新建归档库时将编号留空，连接原有库时填入那个库的编号。

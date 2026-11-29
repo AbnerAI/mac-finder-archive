@@ -14,14 +14,20 @@ Both apps were built from this source and passed local signature verification on
 
 ## Installation
 
-### 1. Check the requirements
+### Prebuilt Intel preview
+
+On an Intel Mac with macOS 15 or later, unzip `mac-finder-archive-0.6.15-intel-preview.zip` and follow the included `INSTALL.txt`. Both apps are already built. Set up Python and authorize Baidu Netdisk as described in the guide. The preview uses ad hoc signatures, so macOS may ask you to approve each app in Privacy & Security. Installation and File Provider activation on a second Mac have yet to be verified.
+
+### Build from source
+
+#### 1. Check the requirements
 
 - **macOS 15 or later on Intel.** The full workflow on Apple silicon has yet to be verified.
 - **Python 3.9 or later.** The app looks for `/usr/local/bin/python3`, `/opt/homebrew/bin/python3` and `/usr/bin/python3`, in that order. If Python runs in Terminal and the app cannot find it, check the install path and version. [Python on macOS](https://docs.python.org/3/using/mac.html)
 - **Apple build tools with the macOS 15 SDK or later.** Check with `xcrun --sdk macosx --show-sdk-version`. Install the Command Line Tools with `xcode-select --install`, or set `DEVELOPER_DIR` to a compatible Xcode installation. [Apple’s Command Line Tools instructions](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools)
 - **Baidu’s bdpan 3.9.0 CLI for Intel macOS (`darwin-amd64`).** Baidu supplies the CLI separately.
 
-### 2. Install and authorize bdpan
+#### 2. Install and authorize bdpan
 
 Download and extract the exact Intel build. The archive contains the executable at `bdpan/bdpan`. Keep the extracted folder where you can find it when connecting the app. [Baidu’s bdpan 3.9.0 Intel download](https://issuecdn.baidupcs.com/issue/netdisk/ai-bdpan/mac-intel/3.9.0/bdpan-3.9.0-darwin-amd64.tar.gz)
 
@@ -41,7 +47,7 @@ PATH="$bdpan_dir:$PATH" bash scripts/login.sh
 
 If the script asks for confirmation, read Baidu’s authorization instructions, then run `PATH="$bdpan_dir:$PATH" bash scripts/login.sh --confirmed`. Sign in to your own Baidu account on the official page returned by the script, then connect the archive library in the app. [Baidu’s authorization instructions](https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/reference/authentication.md)
 
-### 3. Build and install the apps
+#### 3. Build and install the apps
 
 Download or clone this repository from GitHub. From the repository root, run these commands.
 
@@ -54,7 +60,7 @@ In Finder, move **百度文件夹归档.app** and **百度归档.app** from `dis
 
 The commands apply local ad hoc signatures for use on the Mac that built the apps. A notarized package for distribution has yet to be verified. If macOS blocks the app from opening, confirm that it came from your local build and follow Apple’s instructions for approving that specific app. [Apple’s instructions for opening apps](https://support.apple.com/en-us/102445)
 
-### 4. Connect the archive library
+#### 4. Connect the archive library
 
 1. Open **百度文件夹归档.app**. In the menu bar, choose **归档 → 打开归档管理窗口** (Archive → Open Archive Manager), then click **连接归档库…** (Connect Archive Library).
 2. Select the authorized `bdpan` executable. Leave the library ID blank to create a library, or enter your existing library’s ID to reconnect it.
