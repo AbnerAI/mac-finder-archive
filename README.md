@@ -2,9 +2,9 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Synced folders can take up gigabytes on a Mac. Deleting files to reclaim that space can also delete their cloud copies when two-way sync is active.
+**Keep your files and reclaim space on your Mac.** Right-click a local folder you don't need right now in Finder to create an independent archive on Baidu Netdisk. The archive preserves its filenames and subfolders. Once the cloud copy is verified, you can free the space those files use on your Mac.
 
-**Mac Finder Archive makes a separate, verified copy on Baidu Netdisk before you free local space.** Right-click a folder in Finder to archive it with its original filenames and subfolders. Double-click a placeholder to restore just that file to its original path. On another Mac, reconnect the same archive library and restore the folders you choose under a new root.
+Double-click a placeholder to restore a single file to its original path. You can still browse the archive in Finder if you later remove the local folder. To restore a whole folder on this Mac or a new one, choose a destination and the app recreates the original directory structure. On a new Mac, reconnect to the same archive library first.
 
 ![Mac Finder Archive · Archive and restore files from Finder](assets/cover.png)
 
@@ -74,7 +74,9 @@ In Finder, right-click a folder and choose an action from **Services**. You can 
 - **View progress or retry.** The **归档** menu and Archive Manager show progress and errors. Retry failed jobs from the manager. Closing the window leaves the app running in the background. Keep the app running for archive browsing and on-demand retrieval.
 - **Skipped items.** Dotfiles, Finder-hidden items, Office lock files, and common temporary and cache files stay in the source folder. Unsupported file types, attributes the app cannot restore safely, and file conflicts prompt an error and preserve the originals.
 
-Before freeing space, the app reads back cloud contents as needed and checks SHA-256. If the source is in a two-way sync folder, the sync client may propagate local deletions or placeholders. Check the separate archive destination shown in the confirmation and verify that you can recover files from it before freeing space.
+Before freeing space, the app reads back cloud contents as needed and checks SHA-256.
+
+If the source is in a two-way sync folder, the sync client may propagate local deletions or placeholders. Check the independent archive destination shown in the confirmation and verify that you can recover files from it before freeing space.
 
 ## Restore a folder or move to a new Mac
 
