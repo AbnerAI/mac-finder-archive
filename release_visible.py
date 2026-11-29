@@ -3,7 +3,7 @@ import hashlib
 import os
 import stat
 
-from folder_archive import ArchiveError, READ_DIR, is_ignored_item, open_at, source_prefix
+from folder_archive import ArchiveError, ArchivePaused, READ_DIR, is_ignored_item, open_at, source_prefix
 from folder_backend import canonical, RequestError
 import file_metadata
 import release_local as tx
@@ -272,6 +272,10 @@ def finish(selected, journal, value, *, snapshot=None, authorize_resume=None, pr
                     tx._save(journal, value)
                 _purge(root, parent, selected, stage, hold, value, paths)
                 result = tx._complete(journal, dict(value))
+            except ArchivePaused:
+                # Only the read-only resume authorization above can acknowledge a pause.
+                # Preserve the prior journal and hold for fresh authorization on resume.
+                raise
             except Exception:
                 _check_binding(parent, root, selected, value)
                 _rollback(root, stage, hold, journal, value)

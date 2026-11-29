@@ -11,9 +11,27 @@ private func failure(_ message: String) -> NSError {
     return NSError(domain: appID, code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
 
-private struct Library: Codable {
+private struct GoogleLibrary: Codable, Equatable {
+    let session: String
+    let mirror: String
+    var rclone: String? = nil
+    var remote: String? = nil
+}
+
+private struct Library: Codable, Equatable {
     let binary: String
     let archiveID: String
+    var google: GoogleLibrary? = nil
+
+    var provider: ArchiveProvider { google == nil ? .baidu : .google }
+
+    var settingsFile: String { provider == .baidu ? "settings.json" : "google-settings.json" }
+}
+
+private struct RunningBridge {
+    let library: Library
+    let process: Process
+    let pairing: URL
 }
 
 private struct Receipt: Decodable {
@@ -79,12 +97,33 @@ private func privateTool(_ source: URL) throws -> String {
     return destination.path
 }
 
-private func library() throws -> Library {
-    let path = try support().appendingPathComponent("settings.json")
+private func library(_ provider: ArchiveProvider = .baidu) throws -> Library {
+    let name = provider == .baidu ? "settings.json" : "google-settings.json"
+    let path = try support().appendingPathComponent(name)
     guard fm.fileExists(atPath: path.path) else {
-        throw failure("请在「连接归档库」选择本机已授权的百度工具。")
+        throw failure(provider == .baidu ? "请先连接百度归档库。" : "请先连接 Google Drive 归档库。")
     }
-    return try JSONDecoder().decode(Library.self, from: Data(contentsOf: path))
+    let value = try JSONDecoder().decode(Library.self, from: Data(contentsOf: path))
+    guard value.provider == provider, UUID(uuidString: value.archiveID)?.uuidString.lowercased() == value.archiveID else {
+        throw failure("归档库配置无效，请重新连接。")
+    }
+    return value
+}
+
+private func library(for job: FolderJob) throws -> Library {
+    let current = try library(job.provider)
+    guard current.archiveID == job.libraryID else { throw failure("请先连接这项任务原来的归档库。") }
+    return current
+}
+
+private func connectedLibraries() -> [Library] {
+    let known: [ArchiveProvider] = [.baidu, .google]
+    let connected = known.compactMap { try? library($0) }
+    if connected.count == 2 && connected[0].archiveID == connected[1].archiveID {
+        // Keep old Baidu pairing routable even if a manually edited Google setting collides.
+        return Array(connected.prefix(1))
+    }
+    return connected
 }
 
 private func python() throws -> URL {
@@ -111,10 +150,10 @@ private func command(_ executable: URL, _ arguments: [String], input: FileHandle
     task.waitUntilExit()
     guard task.terminationStatus == 0 else {
         if output.contains("authorization_required") || output.contains("notAuthenticated") {
-            throw failure("请重新登录并授权百度网盘，再重试。")
+            throw failure("请重新登录并授权所选网盘，再重试。")
         }
         throw NSError(domain: "FolderArchiveCommand", code: Int(task.terminationStatus), userInfo:
-            [NSLocalizedDescriptionKey: output.isEmpty ? "操作未完成，请检查百度授权和网络连接。" : String(output.suffix(1200))])
+            [NSLocalizedDescriptionKey: output.isEmpty ? "操作未完成，请检查网盘授权和网络连接。" : String(output.suffix(1200))])
     }
     return output
 }
@@ -127,8 +166,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var window: NSWindow?
     private var presentingRelease = false
     private var pendingReleaseFolders = [URL]()
-    private var bridge: Process?
-    private var pair: URL?
+    private var bridges: [String: RunningBridge] = [:]
     private let table = NSTableView()
     private var store: FolderQueue?
     private var active: UUID?
@@ -154,6 +192,8 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var menuBarItem: NSStatusItem?
     private var managerClickMonitor: Any?
     private let queueSummary = NSMenuItem()
+    private let pauseMenuItem = NSMenuItem()
+    private let pauseManagerButton = NSButton()
     private var submissionIssue: String?
 
     private func buildManagerWindow() -> NSWindow {
@@ -163,7 +203,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.delegate = self
-        let intro = NSTextField(wrappingLabelWithString: "在 Finder 中右键文件夹，从 Services 选择归档方式。可在侧栏「百度归档」按需打开归档文件。隐藏项和常见临时文件会留在本机。")
+        let intro = NSTextField(wrappingLabelWithString: "在 Finder 中右键文件夹，从 Services 选择归档方式。每个文件夹只绑定一个网盘。隐藏项和常见临时文件留在本机。")
         status.isSelectable = true
         libraryLabel.isSelectable = true
         for text in [intro, status, libraryLabel] { text.preferredMaxLayoutWidth = 610 }
@@ -185,7 +225,10 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         scroll.borderType = .bezelBorder
         let retry = NSButton(title: "重试选中的任务", target: self, action: #selector(retrySelected))
         let showEntries = NSButton(title: "修复原位置", target: self, action: #selector(showSelectedEntries))
-        let jobActions = NSStackView(views: [retry, showEntries, NSButton(title: "复制百度网盘路径", target: self,
+        pauseManagerButton.target = self
+        pauseManagerButton.action = #selector(toggleArchivePause)
+        pauseManagerButton.bezelStyle = .rounded
+        let jobActions = NSStackView(views: [pauseManagerButton, retry, showEntries, NSButton(title: "复制网盘路径", target: self,
                                                             action: #selector(copyCloudPath))])
         let stack = NSStackView(views: [intro, buttons, libraryButtons, libraryLabel, scroll, jobActions, status])
         stack.orientation = .vertical
@@ -221,9 +264,14 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         NSApp.mainMenu = bar
         let actions = NSMenu()
         actions.delegate = self
+        actions.autoenablesItems = false
+        queueSummary.isEnabled = false
         actions.addItem(queueSummary)
         actions.addItem(.separator())
         actions.addItem(withTitle: "查看当前进度", action: #selector(showCurrentProgress), keyEquivalent: "").target = self
+        pauseMenuItem.target = self
+        pauseMenuItem.action = #selector(toggleArchivePause)
+        actions.addItem(pauseMenuItem)
         actions.addItem(withTitle: "在 Finder 中打开归档", action: #selector(openLibrary), keyEquivalent: "").target = self
         actions.addItem(withTitle: "打开归档管理窗口", action: #selector(showManager), keyEquivalent: "").target = self
         actions.addItem(withTitle: "退出百度归档", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
@@ -244,12 +292,16 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             timer = updateTimer
             RunLoop.main.add(updateTimer, forMode: .common)
             table.reloadData()
-            let config = try library()
-            display(config)
-            migrationIssue = entryMigrations?.latestIssue(libraryID: config.archiveID)
+            let libraries = connectedLibraries()
+            displayLibraries()
+            if let baidu = libraries.first(where: { $0.provider == .baidu }) {
+                migrationIssue = entryMigrations?.latestIssue(libraryID: baidu.archiveID)
+            }
             connection.async {
-                do { _ = try self.start(config) }
-                catch { self.recordIssue(error.localizedDescription) }
+                for config in libraries {
+                    do { _ = try self.start(config) }
+                    catch { self.recordIssue(error.localizedDescription) }
+                }
             }
         } catch { recordIssue(error.localizedDescription) }
         // Registration can synchronously deliver the first pending Finder request.
@@ -315,16 +367,15 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         fetchingTicket = true
         activeFetchTicket = url.path
         do {
-            let libraryID = try fetchCurrentLibraryID()
+            let libraryID = try fetchTicketLibraryID(url)
             let ticket = try readFetchTicket(url, libraryID: libraryID)
             guard let jobs = store?.jobs, let directory = progressDirectory else {
                 throw failure("本机归档队列未能打开，现有文件入口已保留。")
             }
             let matches = jobs.filter { $0.id.uuidString == ticket.jobID && $0.libraryID == ticket.archiveID &&
                                         $0.state == .complete && $0.releaseRoot != nil }
-            guard matches.count == 1 else { throw failure("没有找到这个入口对应的已完成归档任务，请从「百度归档」核对。") }
-            let job = matches[0], config = try library()
-            guard config.archiveID == libraryID else { throw failure("当前归档库已改变，请重新打开文件入口。") }
+            guard matches.count == 1 else { throw failure("没有找到这个入口对应的已完成归档任务，请从对应的 Finder 归档库核对。") }
+            let job = matches[0], config = try library(for: job)
             let journal = directory.appendingPathComponent(job.id.uuidString + ".release.json")
             status.stringValue = "正在取回文件到原位置…"
             refreshProgress()
@@ -356,11 +407,39 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         refreshProgress()
     }
 
+    @objc func toggleArchivePause() {
+        guard let store = store, !store.isPaused || active == nil else { return }
+        do {
+            try store.setPaused(!store.isPaused)
+            table.reloadData()
+            tick()
+            status.stringValue = store.isPaused ?
+                (active == nil ? "归档已暂停，点击「继续归档」恢复队列。" : "正在暂停，当前操作会先安全完成。") :
+                "已继续归档队列。"
+        } catch { message(error.localizedDescription) }
+    }
+
     private func refreshProgress() {
         let jobs = store?.jobs ?? []
         let current = jobs.first { $0.id == active }
+        let paused = store?.isPaused == true
+        let pausing = paused && active != nil
+        let pauseTitle = pausing ? "正在暂停…" : (paused ? "继续归档" : "暂停归档")
+        let pauseEnabled = store != nil && !pausing
+        pauseMenuItem.title = pauseTitle
+        pauseMenuItem.isEnabled = pauseEnabled
+        pauseManagerButton.title = pauseTitle
+        pauseManagerButton.isEnabled = pauseEnabled
+        progressPanel?.updatePauseButton(title: pauseTitle, enabled: pauseEnabled)
+
         var title = "归档"
-        if submissionIssue != nil {
+        if pausing, let job = current {
+            queueSummary.title = job.cloudRelativePath + " · 正在暂停 · " + activeProgress
+            title = "归档 · 正在暂停"
+        } else if paused && !restoring {
+            queueSummary.title = "归档队列已暂停"
+            title = "归档 · 已暂停"
+        } else if submissionIssue != nil {
             queueSummary.title = "有操作需要处理，请打开管理窗口"
             title = "归档 · 需处理"
         } else if let job = current {
@@ -390,34 +469,45 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         menuBarItem?.button?.title = title
         menuBarItem?.button?.toolTip = queueSummary.title
         if let id = displayedProgressID, let job = jobs.first(where: { $0.id == id }) {
-            let report = id == active ? activeReport : nil
+            var report = id == active ? activeReport : nil
+            if paused && job.state.isWaiting, let directory = progressDirectory,
+               let data = try? Data(contentsOf: directory.appendingPathComponent(id.uuidString + ".json")) {
+                report = try? JSONDecoder().decode(FolderProgress.self, from: data)
+            }
             progressPanel?.update(job: job, stage: id == active ? (report?.stage ?? activeProgress) : "",
-                                  verified: report?.verified ?? 0, total: report?.total ?? 0)
+                                  verified: report?.verified ?? 0, total: report?.total ?? 0, queuePaused: paused)
         }
+    }
+
+    private func progressWindow() -> FolderProgressWindow {
+        if let panel = progressPanel { return panel }
+        let panel = FolderProgressWindow(target: self, showManager: #selector(showManager),
+                                         togglePause: #selector(toggleArchivePause))
+        progressPanel = panel
+        return panel
     }
 
     private func showProgress(_ id: UUID) {
         displayedProgressID = id
-        if progressPanel == nil {
-            progressPanel = FolderProgressWindow(target: self, action: #selector(showManager))
-        }
+        let panel = progressWindow()
         refreshProgress()
-        progressPanel?.orderFrontRegardless()
+        panel.orderFrontRegardless()
     }
 
     @objc func showCurrentProgress() {
         if let issue = submissionIssue { showProgressIssue(issue); return }
-        guard let jobs = store?.jobs, let id = active ?? jobs.last?.id else { showManager(); return }
+        guard let store = store else { showManager(); return }
+        let waiting = store.isPaused ? store.jobs.first(where: { $0.state.isWaiting }) : nil
+        guard let id = active ?? waiting?.id ?? store.jobs.last?.id else { showManager(); return }
         showProgress(id)
     }
 
     private func showProgressIssue(_ issue: String) {
         displayedProgressID = nil
-        if progressPanel == nil {
-            progressPanel = FolderProgressWindow(target: self, action: #selector(showManager))
-        }
-        progressPanel?.showIssue(issue)
-        progressPanel?.orderFrontRegardless()
+        let panel = progressWindow()
+        refreshProgress()
+        panel.showIssue(issue)
+        panel.orderFrontRegardless()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -433,7 +523,9 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         if let monitor = managerClickMonitor { NSEvent.removeMonitor(monitor) }
         timer?.invalidate()
         networkMonitor.cancel()
-        connection.sync { if let task = bridge, task.isRunning { task.terminate() } }
+        connection.sync {
+            for endpoint in bridges.values where endpoint.process.isRunning { endpoint.process.terminate() }
+        }
     }
     private var managerIsShowing: Bool {
         guard let manager = window else { return false }
@@ -486,12 +578,62 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
         if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
     }
-    private func display(_ config: Library) { libraryLabel.stringValue = "归档库编号（换机用）  " + config.archiveID }
+    private func displayLibraries() {
+        let libraries = connectedLibraries()
+        libraryLabel.stringValue = libraries.isEmpty ? "请连接归档库" : libraries.map {
+            $0.provider.displayName + " · 归档库编号（换机用） " + $0.archiveID
+        }.joined(separator: "\n")
+    }
+
+    private func chooseProvider(_ title: String, options: [ArchiveProvider]) -> ArchiveProvider? {
+        if options.count == 1 { return options[0] }
+        guard !options.isEmpty else { return nil }
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.activate(ignoringOtherApps: true)
+        let dialog = NSAlert()
+        dialog.messageText = title
+        for provider in options { dialog.addButton(withTitle: provider.displayName) }
+        dialog.addButton(withTitle: "取消")
+        let offset = dialog.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        return options.indices.contains(offset) ? options[offset] : nil
+    }
+
+    private func archiveProvider(for folder: URL) throws -> ArchiveProvider? {
+        guard let store = store else { throw failure("本机归档队列未能打开。") }
+        if let provider = try store.boundProvider(for: folder) {
+            _ = try library(provider)
+            return provider
+        }
+        let options = connectedLibraries().map { $0.provider }
+        guard !options.isEmpty else { throw failure("请先在归档管理窗口连接一个归档库。") }
+        return chooseProvider("选择此文件夹的归档网盘", options: options)
+    }
+
+    private func saveConnection(_ config: Library) throws {
+        let other: ArchiveProvider = config.provider == .baidu ? .google : .baidu
+        guard (try? library(other).archiveID) != config.archiveID else {
+            throw failure("两个网盘需要使用不同的归档库编号。")
+        }
+        try JSONEncoder().encode(config).write(to: support().appendingPathComponent(config.settingsFile), options: .atomic)
+        displayLibraries()
+        submissionIssue = nil
+        connection.async {
+            do { _ = try self.start(config); self.message("已连接" + config.provider.displayName + "归档库。") }
+            catch { self.recordIssue(error.localizedDescription) }
+        }
+    }
 
     @objc func configure() {
         guard active == nil, !restoring, !configuring else { message("请等待当前操作完成。"); return }
         configuring = true
         defer { configuring = false; resumeBackgroundPresentation() }
+        guard let provider = chooseProvider("连接归档库", options: [.baidu, .google]) else { return }
+        if provider == .google {
+            do {
+                if let config = try googleConfiguration() { try saveConnection(config) }
+            } catch { message(error.localizedDescription) }
+            return
+        }
         let panel = NSOpenPanel()
         panel.message = "先在这台 Mac 上登录并授权原来的百度账号，再选择已授权的 bdpan 工具。"
         guard panel.runModal() == .OK, let tool = panel.url else { return }
@@ -508,20 +650,91 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             else { message("请选择可执行的百度工具，并填写有效的归档库编号。"); return }
         do {
             let config = Library(binary: try privateTool(tool), archiveID: id.uuidString.lowercased())
-            try JSONEncoder().encode(config).write(to: support().appendingPathComponent("settings.json"), options: .atomic)
-            display(config)
-            submissionIssue = nil
-            connection.async {
-                if let previous = self.bridge, previous.isRunning { previous.terminate(); previous.waitUntilExit() }
-                self.bridge = nil; self.pair = nil
-                do { _ = try self.start(config); self.message("连接已保存。可打开归档位置。") }
-                catch { self.recordIssue(error.localizedDescription) }
-            }
+            try saveConnection(config)
         } catch { message(error.localizedDescription) }
     }
 
+    private func googleConfiguration() throws -> Library? {
+        let home = fm.homeDirectoryForCurrentUser
+        let prior = try? library(.google)
+        let colabPaths = [prior?.binary ?? "", home.appendingPathComponent(".local/bin/colab").path,
+                          "/usr/local/bin/colab", "/opt/homebrew/bin/colab"]
+        let cli: String
+        if let found = colabPaths.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            cli = found
+        } else {
+            let picker = NSOpenPanel()
+            picker.message = "选择已安装的 Google Colab CLI 可执行文件。"
+            guard picker.runModal() == .OK, let tool = picker.url else { return nil }
+            guard fm.isExecutableFile(atPath: tool.path) else { throw failure("请选择可执行的 colab 工具。") }
+            cli = tool.path
+        }
+        let storage = home.appendingPathComponent("Library/CloudStorage")
+        let candidates = (try? fm.contentsOfDirectory(at: storage, includingPropertiesForKeys: [.isDirectoryKey],
+                                                       options: .skipsHiddenFiles)) ?? []
+        let mirrors = candidates.filter { $0.lastPathComponent.hasPrefix("GoogleDrive-") }
+            .map { $0.appendingPathComponent("My Drive/Mac Finder Archive") }
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        let mirror: URL
+        if let previous = prior?.google?.mirror, let found = mirrors.first(where: { $0.path == previous }) {
+            mirror = found
+        } else if mirrors.count == 1 {
+            mirror = mirrors[0]
+        } else {
+            guard let chosen = chooseDirectory(prompt: "使用此归档目录", message:
+                "选择 Google Drive 桌面客户端「My Drive」中的「Mac Finder Archive」。") else { return nil }
+            guard mirrors.contains(where: { $0.standardizedFileURL == chosen.standardizedFileURL }) else {
+                throw failure("请先登录 Google Drive 桌面客户端，再选择 My Drive 下的 Mac Finder Archive。")
+            }
+            mirror = chosen
+        }
+        let dialogue = NSAlert()
+        dialogue.messageText = "连接 Google Drive"
+        dialogue.informativeText = "Colab 会话用于并行上传。请先在终端运行 colab new -s 会话名 和 colab drivemount -s 会话名。换机时填原归档库编号。rclone 远程名留空时用独立回读校验。"
+        let session = NSTextField(string: prior?.google?.session ?? "mac-finder-archive")
+        let identifier = NSTextField(string: prior?.archiveID ?? "")
+        let remote = NSTextField(string: prior?.google?.remote ?? "")
+        session.placeholderString = "Colab 会话名"
+        identifier.placeholderString = "归档库编号 · 新建可留空"
+        remote.placeholderString = "rclone 远程名 · 可选，例如 gdrive"
+        let fields = NSStackView(views: [session, identifier, remote])
+        fields.orientation = .vertical
+        fields.alignment = .leading
+        fields.spacing = 8
+        fields.frame = NSRect(x: 0, y: 0, width: 360, height: 92)
+        for field in [session, identifier, remote] { field.widthAnchor.constraint(equalToConstant: 360).isActive = true }
+        dialogue.accessoryView = fields
+        dialogue.addButton(withTitle: "连接")
+        dialogue.addButton(withTitle: "取消")
+        guard dialogue.runModal() == .alertFirstButtonReturn else { return nil }
+        let sessionName = session.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requested = identifier.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let remoteName = remote.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard sessionName.range(of: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$", options: .regularExpression) != nil,
+              let id = requested.isEmpty ? UUID() : UUID(uuidString: requested) else {
+            throw failure("请填写有效的 Colab 会话名和归档库编号。")
+        }
+        var options = GoogleLibrary(session: sessionName, mirror: mirror.path)
+        if !remoteName.isEmpty {
+            guard remoteName.range(of: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$", options: .regularExpression) != nil,
+                  let rclone = ["/usr/local/bin/rclone", "/opt/homebrew/bin/rclone",
+                                home.appendingPathComponent(".local/bin/rclone").path]
+                    .first(where: { fm.isExecutableFile(atPath: $0) }) else {
+                throw failure("请安装 rclone 并填入已授权的远程名，或留空使用回读校验。")
+            }
+            options.rclone = rclone
+            options.remote = remoteName
+        }
+        return Library(binary: cli, archiveID: id.uuidString.lowercased(), google: options)
+    }
+
     private func start(_ config: Library) throws -> URL {
-        if let running = bridge, running.isRunning, let p = pair { return p }
+        if let current = bridges[config.archiveID] {
+            guard current.library.provider == config.provider else { throw failure("两个网盘不能复用归档库编号。") }
+            if current.process.isRunning && current.library == config { return current.pairing }
+            if current.process.isRunning { current.process.terminate(); current.process.waitUntilExit() }
+            bridges.removeValue(forKey: config.archiveID)
+        }
         guard UUID(uuidString: config.archiveID) != nil else { throw failure("归档库 ID 无效。") }
         let root = try support().appendingPathComponent(config.archiveID)
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -535,19 +748,28 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         output.seekToEndOfFile()
         let task = Process()
         task.executableURL = try python()
-        task.arguments = ["-B", "-u", try script("bridge"), "--bdpan", config.binary, "--archive-id", config.archiveID,
-                          "--pairing", pairing.path, "--reuse-pairing", "--ready-file", ready.path]
+        var arguments = ["-B", "-u", try script("bridge"), "--archive-id", config.archiveID,
+                         "--pairing", pairing.path, "--reuse-pairing", "--ready-file", ready.path]
+        if let google = config.google {
+            arguments += ["--colab", config.binary, "--colab-session", google.session, "--google-mirror", google.mirror]
+            if let rclone = google.rclone, let remote = google.remote {
+                arguments += ["--google-rclone", rclone, "--google-remote", remote]
+            }
+        } else {
+            arguments += ["--bdpan", config.binary]
+        }
+        task.arguments = arguments
         task.standardInput = FileHandle.nullDevice; task.standardOutput = output; task.standardError = output
         try task.run()
         let deadline = ProcessInfo.processInfo.systemUptime + 45
         while !fm.fileExists(atPath: ready.path) {
             guard task.isRunning, ProcessInfo.processInfo.systemUptime < deadline else {
                 if task.isRunning { task.terminate() }
-                throw failure("本机连接未能启动。请检查 bdpan 版本，以及此归档库是否已在另一进程使用。")
+                throw failure(config.provider.displayName + "归档连接未能启动，请核对归档工具和连接配置。")
             }
             Thread.sleep(forTimeInterval: 0.12)
         }
-        bridge = task; pair = pairing
+        bridges[config.archiveID] = RunningBridge(library: config, process: task, pairing: pairing)
         return pairing
     }
 
@@ -581,12 +803,16 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     @objc func openLibrary() {
+        let available = connectedLibraries()
+        guard !available.isEmpty else { message("请先连接归档库。"); return }
+        guard let provider = chooseProvider("打开 Finder 归档位置", options: available.map({ $0.provider })),
+              let config = available.first(where: { $0.provider == provider }) else { return }
         connection.async {
             do {
-                let url = try self.native(self.start(library()))
+                let url = try self.native(self.start(config))
                 DispatchQueue.main.async {
                     if let location = url, NSWorkspace.shared.open(location) { self.message("已打开归档位置。") }
-                    else { self.message("请从 Finder 的 Locations 打开「百度归档」。") }
+                    else { self.message("请从 Finder 的 Locations 打开已连接的归档库。") }
                 }
             } catch { self.message(error.localizedDescription) }
         }
@@ -616,7 +842,21 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     @objc func choose() {
         if let url = chooseDirectory(prompt: "归档文件夹", message: "选择要归档并保留原件的文件夹。隐藏项和常见临时文件会留在本机。") {
-            do { try enqueue(url) } catch { recordIssue(error.localizedDescription) }
+            prepareCopy(url)
+        }
+    }
+
+    private func prepareCopy(_ folder: URL) {
+        guard !presentingRelease, !restoring, !configuring else { message("请等待当前操作完成。"); return }
+        presentingRelease = true
+        defer { presentingRelease = false; resumeBackgroundPresentation() }
+        do {
+            guard let provider = try archiveProvider(for: folder) else { return }
+            let id = try enqueue(folder, provider: provider)
+            showProgress(id)
+        } catch {
+            recordIssue(error.localizedDescription)
+            showProgressIssue(error.localizedDescription)
         }
     }
 
@@ -636,6 +876,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     private func prepareRelease(_ url: URL) {
+        guard !restoring, !configuring else { message("请等待当前操作完成。"); return }
         pendingReleaseFolders.append(url)
         guard !presentingRelease else { return }
         presentingRelease = true
@@ -657,19 +898,22 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
         do {
             let identity = try FolderJob.identity(url)
-            let config = try library()
-            if let original = try priorArchive(for: url, libraryID: config.archiveID, identity: identity),
+            guard let provider = try archiveProvider(for: url) else { return }
+            let config = try library(provider)
+            try checkSource(url, library: config)
+            if let original = try priorArchive(for: url, libraryID: config.archiveID, identity: identity, provider: provider),
                let binding = original.releaseRoot {
                 let root = URL(fileURLWithPath: binding.path)
                 let relative = url.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/")
                 NSApp.setActivationPolicy(.accessory)
                 guard case .release = confirmRelease(source: url, root: root, relative: relative,
-                    cloudPath: original.cloudPath, preferenceNote: nil, existingArchive: true) else { return }
-                guard try library().archiveID == config.archiveID,
+                    cloudPath: original.cloudPath, preferenceNote: nil, existingArchive: true,
+                    providerName: provider.displayName) else { return }
+                guard try library(provider) == config,
                       try FolderJob.identity(url) == identity else {
                     throw failure("归档库或源文件夹已改变，请在 Finder 中重新选择。")
                 }
-                let id = try enqueue(url, releaseRoot: binding, confirmedIdentity: identity, original: original)
+                let id = try enqueue(url, releaseRoot: binding, confirmedIdentity: identity, original: original, provider: provider)
                 showProgress(id)
                 return
             }
@@ -684,13 +928,13 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                 let root = URL(fileURLWithPath: binding.path)
                 let relative = url.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/")
                 let pending = store?.jobs.first { job in
-                    job.libraryID == config.archiveID && job.path == url.path &&
+                    job.provider == provider && job.libraryID == config.archiveID && job.path == url.path &&
                     (job.device, job.inode) == identity && job.releaseRoot == binding &&
                     [.queued, .running, .retrying].contains(job.state)
                 }
                 let source = binding.cloudSource
                 let cloudRelative = ([source.name] + source.subpath + [relative]).joined(separator: "/")
-                let cloud = pending?.cloudPath ?? FolderJob.cloudPath(libraryID: config.archiveID, relative: cloudRelative)
+                let cloud = pending?.cloudPath ?? FolderJob.cloudPath(libraryID: config.archiveID, relative: cloudRelative, provider: provider)
                 var preferenceNote: String? = nil
                 if remember && settings.isRemembered(defaultRoot) &&
                     root.pathComponents.count < URL(fileURLWithPath: defaultRoot.path).pathComponents.count {
@@ -698,7 +942,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                         "」。如需替换它，可在「同步盘根目录…」中更改。"
                 }
                 switch confirmRelease(source: url, root: root, relative: relative, cloudPath: cloud,
-                                      preferenceNote: preferenceNote) {
+                                      preferenceNote: preferenceNote, providerName: provider.displayName) {
                 case .cancel: return
                 case .changeRoot:
                     if let choice = chooseSourceRoot(initial: root) {
@@ -710,12 +954,12 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                     var current = try SyncRoots(directory: directory)
                     let automatic = try current.resolve(folder: url)
                     let checked = hasExplicitRoot ? try current.explicitRoot(root, for: url) : automatic
-                    guard try library().archiveID == config.archiveID, checked == binding,
+                    guard try library(provider) == config, checked == binding,
                           try FolderJob.identity(url) == identity else {
                         throw failure("归档库、源文件夹或所选根目录已改变，请重新选择。")
                     }
                     if remember { try current.remember(root) }
-                    let id = try enqueue(url, releaseRoot: binding, confirmedIdentity: identity)
+                    let id = try enqueue(url, releaseRoot: binding, confirmedIdentity: identity, provider: provider)
                     showProgress(id)
                     return
                 }
@@ -730,19 +974,16 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     func archiveSelectedFolder(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
         guard let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
               urls.count == 1, urls[0].isFileURL else { error.pointee = "请选择一个文件夹。"; return }
-        do { try enqueue(urls[0]) }
-        catch let issue {
-            error.pointee = issue.localizedDescription as NSString
-            recordIssue(issue.localizedDescription)
-        }
+        let selected = urls[0]
+        DispatchQueue.main.async { self.prepareCopy(selected) }
     }
 
     private func priorArchive(for url: URL, libraryID: String, identity: (UInt64, UInt64),
-                              boundTo previousID: UUID? = nil) throws -> FolderJob? {
-        let original = store?.completedRelease(path: url.path, libraryID: libraryID, identity: identity)
+                              provider: ArchiveProvider, boundTo previousID: UUID? = nil) throws -> FolderJob? {
+        let original = store?.completedRelease(path: url.path, libraryID: libraryID, identity: identity, provider: provider)
         if let expected = previousID {
             guard original?.id == expected else {
-                throw failure("没有找到本次操作绑定的原归档，请在 Finder 的「百度归档」中核对。")
+                throw failure("没有找到本次操作绑定的原归档，请在 Finder 中核对。")
             }
         } else if original != nil {
             var info = stat()
@@ -758,24 +999,26 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     @discardableResult
     private func enqueue(_ url: URL, releaseRoot: ReleaseRoot? = nil, confirmedIdentity: (UInt64, UInt64)? = nil,
-                         original: FolderJob? = nil) throws -> UUID {
+                         original: FolderJob? = nil, provider: ArchiveProvider) throws -> UUID {
         var directory: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
             throw failure("请选择一个文件夹。")
         }
         guard let store = store else { throw failure("本机队列未能打开，请检查应用提示后重试。") }
-        let libraryID = try library().archiveID
+        let config = try library(provider)
+        try checkSource(url, library: config)
+        let libraryID = config.archiveID
         let prior: FolderJob?
         let copyRoot: ReleaseRoot?
         if releaseRoot != nil {
             prior = original
             copyRoot = nil
         } else {
-            prior = try priorArchive(for: url, libraryID: libraryID, identity: FolderJob.identity(url))
+            prior = try priorArchive(for: url, libraryID: libraryID, identity: FolderJob.identity(url), provider: provider)
             copyRoot = try prior?.releaseRoot ?? SyncRoots(directory: support()).resolve(folder: url, releasing: false)
         }
         let id = try store.submit(url, libraryID: libraryID, releaseRoot: releaseRoot,
-                                  confirmedIdentity: confirmedIdentity, copyRoot: copyRoot, priorArchive: prior)
+                                  confirmedIdentity: confirmedIdentity, copyRoot: copyRoot, priorArchive: prior, provider: provider)
         submissionIssue = nil
         table.reloadData()
         if let index = store.jobs.firstIndex(where: { $0.id == id }) {
@@ -786,21 +1029,31 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         return id
     }
 
+    private func checkSource(_ folder: URL, library config: Library) throws {
+        guard let google = config.google ?? (try? library(.google))?.google else { return }
+        let source = folder.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        let mirror = URL(fileURLWithPath: google.mirror).standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        guard !source.starts(with: mirror), !mirror.starts(with: source) else {
+            throw failure("源文件夹与 Google Drive 归档目录重叠。请选择其外部的文件夹。")
+        }
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int { return store?.jobs.count ?? 0 }
 
     func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
         guard let jobs = store?.jobs, jobs.indices.contains(row) else { return nil }
         let job = jobs[row]
         let label: String
+        let paused = store?.isPaused == true
         switch job.state {
-        case .queued: label = "等候中"
-        case .running: label = activeProgress.isEmpty ? "处理中" : activeProgress
-        case .retrying: label = "稍后自动重试"
+        case .queued: label = paused ? "已暂停" : "等候中"
+        case .running: label = paused ? "正在暂停" : (activeProgress.isEmpty ? "处理中" : activeProgress)
+        case .retrying: label = paused ? "已暂停" : "稍后自动重试"
         case .failed: label = "需处理"
         case .complete: label = job.releaseRoot == nil ? "已校验" : "已释放"
         }
         let operation = job.releaseRoot == nil ? "保留原件" : "归档并释放"
-        return job.cloudRelativePath + "    ·    " + operation + "    ·    " + label
+        return job.cloudRelativePath + "    ·    " + job.provider.displayName + "    ·    " + operation + "    ·    " + label
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) { displaySelection() }
@@ -813,7 +1066,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         let path = jobs[table.selectedRow].cloudPath
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
-        status.stringValue = "已复制百度网盘路径：" + path
+        status.stringValue = "已复制网盘路径：" + path
     }
 
     private func displaySelection() {
@@ -856,8 +1109,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         guard job.state == .complete, job.releaseRoot != nil else { message("请选中已完成释放的任务。"); return }
         do {
             try entryMigrations?.requireSupportedFormat(job)
-            let config = try library()
-            guard config.archiveID == job.libraryID else { throw failure("请先连接该任务原来的归档库。") }
+            let config = try library(for: job)
             restoring = true
             status.stringValue = "正在修复原位置：核验本机已有正文，其余显示文件替身…"
             queue.async {
@@ -880,7 +1132,8 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         let job = store.jobs[table.selectedRow]
         guard job.state == .failed || job.state == .retrying else { return }
         do {
-            guard try library().archiveID == job.libraryID else { throw failure("请先连接该任务原来的归档库。") }
+            _ = try library(for: job)
+            try store.validateForExecution(job)
             try store.update(job.id) { $0.state = .queued; $0.attempts = 0; $0.nextAttempt = nil; $0.detail = "" }
             table.reloadData()
             tick()
@@ -888,21 +1141,22 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     @objc func restoreFolder() {
-        guard active == nil, !restoring, !configuring else { message("请等待当前操作完成。"); return }
-        do {
-            let config = try library()
-            restoring = true
-            status.stringValue = "正在从百度读取可恢复目录…"
-            queue.async {
-                do {
-                    let pairing = try self.connection.sync { try self.start(config) }
-                    let output = try command(python(), ["-B", try script("folder_restore"), "--pairing", pairing.path, "--list"])
-                    let options = try JSONDecoder().decode([RestoreOption].self, from: Data(output.utf8))
-                    guard options.allSatisfy({ $0.valid }) else { throw failure("云端恢复清单包含无效的相对路径。") }
-                    DispatchQueue.main.async { self.chooseRestoreTarget(options, pairing: pairing, libraryID: config.archiveID) }
-                } catch { self.endRestore(error.localizedDescription) }
-            }
-        } catch { message(error.localizedDescription) }
+        guard active == nil, !restoring, !configuring, !presentingRelease else { message("请等待当前操作完成。"); return }
+        let available = connectedLibraries()
+        guard !available.isEmpty else { message("请先连接归档库。"); return }
+        restoring = true
+        guard let provider = chooseProvider("从哪个网盘恢复", options: available.map({ $0.provider })),
+              let config = available.first(where: { $0.provider == provider }) else { restoring = false; return }
+        status.stringValue = "正在读取" + provider.displayName + "的可恢复目录…"
+        queue.async {
+            do {
+                let pairing = try self.connection.sync { try self.start(config) }
+                let output = try command(python(), ["-B", try script("folder_restore"), "--pairing", pairing.path, "--list"])
+                let options = try JSONDecoder().decode([RestoreOption].self, from: Data(output.utf8))
+                guard options.allSatisfy({ $0.valid }) else { throw failure("云端恢复清单包含无效的相对路径。") }
+                DispatchQueue.main.async { self.chooseRestoreTarget(options, pairing: pairing, config: config) }
+            } catch { self.endRestore(error.localizedDescription) }
+        }
     }
 
     private func endRestore(_ description: String) {
@@ -963,14 +1217,15 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
     }
 
-    private func chooseRestoreTarget(_ options: [RestoreOption], pairing: URL, libraryID: String) {
+    private func chooseRestoreTarget(_ options: [RestoreOption], pairing: URL, config: Library) {
         guard !options.isEmpty else {
-            endRestore("这个库还没有带原根目录记录的归档。早期归档可以从 Finder 的百度归档位置复制到指定目录。")
+            endRestore("这个库还没有可按原路径恢复的归档。可从 Finder 的归档位置复制到指定目录。")
             return
         }
         guard let option = selectRestoreOption(options) else { endRestore("已取消恢复。"); return }
-        let original = store?.existingRestoreRoot(libraryID: libraryID, relative: option.relativePath,
-                                                  sourceName: option.sourceRootName, sourceSubpath: option.sourceRootSubpath ?? [])
+        let original = store?.existingRestoreRoot(libraryID: config.archiveID, relative: option.relativePath,
+                                                  sourceName: option.sourceRootName, sourceSubpath: option.sourceRootSubpath ?? [],
+                                                  provider: config.provider)
         let relativeName = option.relativePath.joined(separator: "/")
         let explanation = original == nil ? "选择本机的恢复位置。" : "已定位到归档时使用的位置，也可以另选目录。"
         guard let root = chooseDirectory(prompt: "使用此位置", message: explanation + "将在所选位置内恢复「" +
@@ -981,22 +1236,30 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             let binding = try ReleaseRoot(root)
             let target = option.relativePath.reduce(root) { $0.appendingPathComponent($1, isDirectory: true) }
             guard confirmRestore(destination: target) else { endRestore("已取消恢复。"); return }
+            guard let store = store else { throw failure("本机归档队列未能打开。") }
+            try checkSource(target, library: config)
+            try store.reserveRestoredFolder(target, provider: config.provider)
             let relative = String(decoding: try JSONEncoder().encode(option.relativePath), as: UTF8.self)
-            status.stringValue = "正在从百度恢复至 " + target.path
+            status.stringValue = "正在从" + config.provider.displayName + "恢复至 " + target.path
             queue.async {
                 do {
                     _ = try command(python(), ["-B", try script("folder_restore"), "--pairing", pairing.path,
                         "--root-id", option.rootID, "--sync-root", root.path, "--expected-relative", relative,
                         "--root-device", String(binding.device), "--root-inode", String(binding.inode),
                         "--alias-helper", Bundle.main.executableURL!.path])
-                    self.endRestore("已恢复并校验：" + target.path)
+                    DispatchQueue.main.async {
+                        do {
+                            try store.reserveRestoredFolder(target, provider: config.provider)
+                            self.endRestore("已恢复并校验：" + target.path)
+                        } catch { self.endRestore("文件已恢复并校验，但未能更新本机归档绑定：" + error.localizedDescription) }
+                    }
                 } catch { self.endRestore("恢复未完成：" + error.localizedDescription) }
             }
         } catch { endRestore(error.localizedDescription) }
     }
 
     private func rearchiveSummary(_ job: FolderJob, original: FolderJob, directory: URL,
-                                  progress: URL, config: Library) throws -> String {
+                                  progress: URL, pauseFile: URL, config: Library) throws -> String {
         let pairing = try connection.sync { try start(config) }
         let journal = directory.appendingPathComponent(original.id.uuidString + ".release.json")
         let releasesSpace = job.releaseRoot != nil
@@ -1004,32 +1267,34 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                          "--device", String(job.device), "--inode", String(job.inode),
                          "--journal", journal.path, "--pairing", pairing.path,
                          "--alias-helper", Bundle.main.executableURL!.path, "--progress-file", progress.path,
+                         "--pause-file", pauseFile.path,
                          "--save-changes"]
         if !releasesSpace { arguments.append("--keep-local") }
+        if job.provider == .google { arguments.append("--parallel-colab") }
         if fileMetadataProviderAvailable(requirePrivatePermissions: true) { arguments.append("--private-permissions") }
         let output = try command(python(), arguments)
         let receipt = try JSONDecoder().decode(RearchiveReceipt.self, from: Data(output.utf8))
         guard !receipt.absent else {
-            throw failure("原归档入口已不在。可从 Finder 侧栏的「百度归档」查看或恢复文件。")
+            throw failure("原归档入口已不在。可从 Finder 侧栏的归档位置查看或恢复文件。")
         }
         guard let name = receipt.name, name == URL(fileURLWithPath: job.path).lastPathComponent,
               let checked = receipt.checked, let released = receipt.released,
               let releasedBytes = receipt.releasedBytes, let preserved = receipt.preserved,
               checked >= 0, released >= 0, released <= checked, releasedBytes >= 0, preserved >= 0,
               releasesSpace || (released == 0 && releasedBytes == 0) else {
-            throw failure("再次归档的回执未能核对，请查看原文件夹和百度归档。")
+            throw failure("再次归档的回执未能核对，请查看原文件夹和所选归档库。")
         }
         let saved = receipt.saved ?? 0
         let path = receipt.supplementPath?.components(separatedBy: "/") ?? []
         guard saved >= 0, (saved == 0 && receipt.supplementPath == nil) ||
                 (saved > 0 && path.count >= 2 && path.first == "补充归档" &&
                  path.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })) else {
-            throw failure("补充归档的回执未能核对，请查看原文件夹和百度归档。")
+            throw failure("补充归档的回执未能核对，请查看原文件夹和所选归档库。")
         }
-        var result = "已核对「" + name + "」的百度原归档，共 " + String(checked) + " 份文件。"
+        var result = "已核对「" + name + "」的" + job.provider.displayName + "原归档，共 " + String(checked) + " 份文件。"
         if saved > 0 {
             result += "已补充归档 " + String(saved) + " 份编辑或新增的文件，本机文件保留。可在 Finder 侧栏查看「" +
-                (["百度归档"] + path).joined(separator: " / ") + "」。"
+                ([job.provider.displayName] + path).joined(separator: " / ") + "」。"
         }
         if releasesSpace {
             if released == 0 {
@@ -1060,15 +1325,22 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             }
             return
         }
-        guard let config = try? library() else { return }
-        guard let job = store.next(libraryID: config.archiveID) else {
-            upgradeOldEntries(config, jobs: store.jobs, directory: directory)
+        guard !store.isPaused else { return }
+        let connected = connectedLibraries()
+        let ids = Dictionary(uniqueKeysWithValues: connected.map { ($0.provider, $0.archiveID) })
+        guard let job = store.next(libraries: ids),
+              let config = connected.first(where: { $0.provider == job.provider }) else {
+            if let baidu = connected.first(where: { $0.provider == .baidu }) {
+                upgradeOldEntries(baidu, jobs: store.jobs, directory: directory)
+            }
             return
         }
         let original: FolderJob?
         do {
+            try store.validateForExecution(job)
+            try checkSource(URL(fileURLWithPath: job.path), library: config)
             original = try priorArchive(for: URL(fileURLWithPath: job.path), libraryID: job.libraryID,
-                                        identity: (job.device, job.inode), boundTo: job.rearchiveOf)
+                                        identity: (job.device, job.inode), provider: job.provider, boundTo: job.rearchiveOf)
             if let original = original, original.cloudRelativePath != job.cloudRelativePath {
                 throw failure("此任务的云端路径与原归档不同。请在 Finder 中重新选择并看到正确的归档位置后确认。")
             }
@@ -1091,6 +1363,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         activeProgress = "正在核对原文件夹"
         activeReport = nil
         let progress = directory.appendingPathComponent(job.id.uuidString + ".json")
+        let pauseFile = store.pauseFile
         try? fm.removeItem(at: progress)
         table.reloadData()
         queue.async {
@@ -1098,15 +1371,17 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             var verified = false
             var entriesCurrent = false
             var transient = false
+            var paused = false
             var summary = ""
             do {
                 if let original = original {
                     summary = try self.rearchiveSummary(job, original: original, directory: directory,
-                                                        progress: progress, config: config)
+                                                        progress: progress, pauseFile: pauseFile, config: config)
                     verified = true
                 } else {
                     var arguments = ["-B", try script("folder_archive"), "--folder", url.path,
-                                     "--skip-hidden", "--progress-file", progress.path]
+                                     "--skip-hidden", "--progress-file", progress.path, "--pause-file", pauseFile.path]
+                    if job.provider == .google { arguments.append("--parallel-colab") }
                     if fileMetadataProviderAvailable(requirePrivatePermissions: true) { arguments.append("--private-permissions") }
                     if let version = job.layoutVersion {
                         guard version == 3, let name = job.sourceRootName, (job.releaseRoot ?? job.copyRoot) != nil else {
@@ -1141,19 +1416,19 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                     let response = try command(python(), arguments)
                     let record = try JSONDecoder().decode(Receipt.self, from: Data(response.utf8))
                     guard (record.released == true) == (job.releaseRoot != nil) else {
-                        throw failure("操作回执与所选归档方式不一致，请核对任务、源位置和百度归档。")
+                        throw failure("操作回执与所选归档方式不一致，请核对任务、源位置和所选归档库。")
                     }
                     guard let skipped = record.skippedHidden, skipped >= 0 else {
                         throw failure("归档回执未确认隐藏项的处理结果，请保留源文件夹并核对。")
                     }
                     guard record.released != true ||
                         (record.keptAlias == true && record.keptFolder == true && record.entryName == "百度归档") else {
-                        throw failure("本地释放回执未确认已保留原目录和归档入口。请从 Finder 的「百度归档」核对。")
+                        throw failure("本地释放回执未确认已保留原目录和归档入口。请从 Finder 的归档库核对。")
                     }
                     verified = true
                     let links = record.links ?? 0
                     let linkCount = links == 0 ? "" : "、" + String(links) + " 个符号链接"
-                    summary = "「" + record.name + "」已在百度校验，共 " + String(record.files) + " 个文件" + linkCount + "。"
+                    summary = "「" + record.name + "」已在" + job.provider.displayName + "校验，共 " + String(record.files) + " 个文件" + linkCount + "。"
                     if record.released == true {
                         summary += record.files + links == 0 ? "本次没有需释放的可见文件。" : "已释放校验通过的可见文件。"
                         do {
@@ -1180,8 +1455,13 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                 }
             } catch {
                 let cause = error as NSError
-                transient = cause.domain == "FolderArchiveCommand" && cause.code == 75
-                summary += (verified ? " 连接 Finder 时遇到问题：" : "归档未完成：") + error.localizedDescription
+                paused = !verified && cause.domain == "FolderArchiveCommand" && cause.code == 76
+                if paused {
+                    summary = "已暂停。继续后会重新核验云端已有内容。"
+                } else {
+                    transient = cause.domain == "FolderArchiveCommand" && cause.code == 75
+                    summary += (verified ? " 连接 Finder 时遇到问题：" : "归档未完成：") + error.localizedDescription
+                }
             }
             if let file = try? support().appendingPathComponent("最近归档.txt") {
                 try? Data(summary.utf8).write(to: file, options: .atomic)
@@ -1190,7 +1470,11 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                 do {
                     try store.update(job.id) { entry in
                         entry.detail = summary
-                        if transient && entry.attempts < 3 {
+                        if paused {
+                            entry.state = .queued
+                            entry.attempts = max(0, entry.attempts - 1)
+                            entry.nextAttempt = nil
+                        } else if transient && entry.attempts < 3 {
                             let delay: Double = entry.attempts == 1 ? 30 : 120
                             entry.state = .retrying
                             entry.nextAttempt = Date().addingTimeInterval(delay)

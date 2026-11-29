@@ -95,15 +95,33 @@ private func fetchReadFile(_ url: URL, exactMode: mode_t?) throws -> Data {
     return data
 }
 
-func fetchCurrentLibraryID() throws -> String {
-    let support = try ticketApplicationSupportRoot(); try fetchPrivateDirectory(support)
-    let raw = try fetchReadFile(support.appendingPathComponent("settings.json"), exactMode: nil)
-    guard let object = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
-          let id = object["archiveID"] as? String,
-          UUID(uuidString: id)?.uuidString.lowercased() == id else {
+func fetchTicketLibraryID(_ url: URL) throws -> String {
+    let support = try ticketApplicationSupportRoot()
+    try fetchPrivateDirectory(support)
+    let prefix = try fetchPathParts(support.path)
+    let parts = try fetchPathParts(url.path)
+    guard parts.count == prefix.count + 4, Array(parts.prefix(prefix.count)) == prefix,
+          parts[prefix.count + 1] == "FetchTickets" else {
+        throw fetchTicketError("这个文件入口不属于当前归档应用。")
+    }
+    let id = parts[prefix.count]
+    guard UUID(uuidString: id)?.uuidString.lowercased() == id else {
         throw fetchTicketError("请先连接这个文件原来的归档库。")
     }
     return id
+}
+
+func verifyConfiguredFetchLibrary(_ id: String) throws {
+    let support = try ticketApplicationSupportRoot()
+    try fetchPrivateDirectory(support)
+    let matches = ["settings.json", "google-settings.json"].filter { name in
+        guard let raw = try? fetchReadFile(support.appendingPathComponent(name), exactMode: nil),
+              let object = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else { return false }
+        return object["archiveID"] as? String == id
+    }
+    guard UUID(uuidString: id)?.uuidString.lowercased() == id, matches.count == 1 else {
+        throw fetchTicketError("请先连接这个文件原来的归档库。")
+    }
 }
 
 func readFetchTicket(_ url: URL, libraryID: String) throws -> FetchTicket {

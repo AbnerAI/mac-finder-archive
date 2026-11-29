@@ -13,7 +13,7 @@ import sys
 import tempfile
 import uuid
 
-from folder_archive import ArchiveError, FolderSnapshot, READ_DIR, READ_FILE, file_chunks, open_at, validate_name
+from folder_archive import ArchiveError, FolderSnapshot, READ_DIR, READ_FILE, check_pause, file_chunks, open_at, validate_name
 from folder_backend import canonical
 import file_metadata
 
@@ -629,11 +629,12 @@ def recover_release(selected, journal_path, *, expected_identity, archive_id, ma
         return _finish(selected, journal_path, value, authorize_resume=authorize_resume, prepare_alias=prepare_alias)
 
 
-def release_verified(snapshot, journal_path, *, mapping=None, prepare_alias=None):
+def release_verified(snapshot, journal_path, *, mapping=None, prepare_alias=None, pause_file=None):
     """Call only AFTER complete remote readback, catalog and recovery-route verification."""
     selected = snapshot.selected
     source_id = identity(os.fstat(snapshot.root))
     with _lock(journal_path):
+        check_pause(pause_file)
         root_id = snapshot.nodes[selected.name]['id']
         value = _load(journal_path, selected, source_id, snapshot.archive_id, mapping, root_id)
         if value and value['state'] != 'rolledBack':
@@ -643,7 +644,7 @@ def release_verified(snapshot, journal_path, *, mapping=None, prepare_alias=None
             if snapshot.skip_hidden:
                 raise ArchiveError('保留原文件夹模式不能接管尚未核对的旧释放任务。')
             return _finish(selected, journal_path, value, prepare_alias=prepare_alias)
-        snapshot.verify()
+        snapshot.verify(pause_file=pause_file)
         records = _plan(snapshot)
         catalog = canonical(snapshot.nodes.values(), snapshot.archive_id,
                             snapshot.relative_path, snapshot.source_root_name, snapshot.source_root_subpath)
@@ -668,6 +669,8 @@ def release_verified(snapshot, journal_path, *, mapping=None, prepare_alias=None
                 ensure_entry_vacant(snapshot.root)
                 value['version'] = 3
                 value['receipt'].update(keptFolder=True, entryName=ENTRY, skippedHidden=snapshot.skipped_hidden)
+            # From this point on, finish (or roll back) the journaled local transaction.
+            check_pause(pause_file)
             _new_stage(dest, value)
         _save(journal_path, value)
         if snapshot.skip_hidden:

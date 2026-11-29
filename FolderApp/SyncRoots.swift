@@ -93,7 +93,7 @@ struct SyncRoots {
 
     // Open each component relative to its checked parent. Keep the user's spelling
     // on every returned prefix for the archive worker's relative path calculation.
-    private static func ancestry(_ folder: URL) throws -> [ReleaseRoot] {
+    static func ancestry(_ folder: URL) throws -> [ReleaseRoot] {
         let components = folder.pathComponents
         guard folder.isFileURL, components.first == "/", components.count > 1,
               !components.contains(".."), !components.contains(".") else {

@@ -1,7 +1,11 @@
 import Foundation
 import Darwin
 
-enum FolderJobState: String, Codable { case queued, running, retrying, failed, complete }
+enum FolderJobState: String, Codable {
+    case queued, running, retrying, failed, complete
+
+    var isWaiting: Bool { self == .queued || self == .retrying }
+}
 
 struct ReleaseRoot: Codable, Equatable {
     let path: String
@@ -54,9 +58,14 @@ struct FolderJob: Codable {
     var attempts: Int
     var nextAttempt: Date?
     var detail: String
+    // Older persisted rows predate provider choice and always use Baidu.
+    var archiveProvider: ArchiveProvider? = nil
+    var sourceBinding: ArchiveSourceBinding? = nil
+    var provider: ArchiveProvider { return archiveProvider ?? .baidu }
 
-    static func cloudPath(libraryID: String, relative: String) -> String {
-        return "我的应用数据/bdpan/MacArchiveLab/我的文件夹/" + libraryID + "/原件/" + relative
+    static func cloudPath(libraryID: String, relative: String, provider: ArchiveProvider = .baidu) -> String {
+        let base = provider == .baidu ? "我的应用数据/bdpan/MacArchiveLab" : "Google Drive/我的云端硬盘/Mac Finder Archive"
+        return base + "/我的文件夹/" + libraryID + "/原件/" + relative
     }
 
     var cloudRelativePath: String {
@@ -70,7 +79,7 @@ struct FolderJob: Codable {
     }
 
     var cloudPath: String {
-        return FolderJob.cloudPath(libraryID: libraryID, relative: cloudRelativePath)
+        return FolderJob.cloudPath(libraryID: libraryID, relative: cloudRelativePath, provider: provider)
     }
 
     static func identity(_ folder: URL) throws -> (UInt64, UInt64) {
@@ -87,14 +96,27 @@ private func queueError(_ message: String) -> NSError {
     return NSError(domain: "FolderArchiveQueue", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
 
+// An older app accepts only a JSON array and treats every row as a Baidu job.
+// Once Google is used, a tagged file keeps an older app from dispatching it.
+private struct ProviderQueueFile: Codable {
+    let version: Int
+    let jobs: [FolderJob]
+    let restores: [ArchiveRestoreReservation]?
+}
+
 // The app's main thread owns the store. Commit the new list before exposing it or starting work.
 final class FolderQueue {
     private let file: URL
+    let pauseFile: URL
     private var lock: Int32 = -1
+    private var usesProviderFormat = false
+    private var restores: [ArchiveRestoreReservation] = []
     private(set) var jobs: [FolderJob] = []
+    private(set) var isPaused = false
 
     init(directory: URL) throws {
         file = directory.appendingPathComponent("folder-queue.json")
+        pauseFile = directory.appendingPathComponent("folder-queue.paused")
         let fd = open(directory.appendingPathComponent("folder-queue.lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw queueError("无法打开本机归档队列。") }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
@@ -102,14 +124,25 @@ final class FolderQueue {
             throw queueError("另一个归档窗口正在管理队列。")
         }
         lock = fd
+        isPaused = FileManager.default.fileExists(atPath: pauseFile.path)
         if FileManager.default.fileExists(atPath: file.path) {
-            let saved = try JSONDecoder().decode([FolderJob].self, from: Data(contentsOf: file))
+            let data = try Data(contentsOf: file), decoder = JSONDecoder()
+            let saved: [FolderJob]
+            if let snapshot = try? decoder.decode(ProviderQueueFile.self, from: data) {
+                guard snapshot.version == 2 else { throw queueError("队列由更新版本创建，请更新归档应用。") }
+                saved = snapshot.jobs
+                usesProviderFormat = true
+                restores = snapshot.restores ?? []
+            } else {
+                saved = try decoder.decode([FolderJob].self, from: data)
+            }
             var restored = saved
             for index in restored.indices where restored[index].state == .running {
                 restored[index].state = .queued
+                if isPaused { restored[index].attempts = max(0, restored[index].attempts - 1) }
                 restored[index].detail = "将重新核验上次已上传的内容。"
             }
-            if restored.contains(where: { $0.state == .queued }) && saved.contains(where: { $0.state == .running }) {
+            if saved.contains(where: { $0.state == .running }) || (!usesProviderFormat && saved.contains(where: { $0.provider == .google })) {
                 try save(restored)
             } else { jobs = saved }
         }
@@ -117,38 +150,60 @@ final class FolderQueue {
 
     deinit { if lock >= 0 { close(lock) } }
 
-    private func save(_ updated: [FolderJob]) throws {
-        try JSONEncoder().encode(updated).write(to: file, options: .atomic)
+    func setPaused(_ paused: Bool) throws {
+        guard paused != isPaused else { return }
+        if paused {
+            // The worker checks this marker before starting new work.
+            try Data().write(to: pauseFile, options: .atomic)
+        } else {
+            try FileManager.default.removeItem(at: pauseFile)
+        }
+        isPaused = paused
+    }
+
+    private func save(_ updated: [FolderJob], reserving reservations: [ArchiveRestoreReservation]? = nil) throws {
+        let restored = reservations ?? restores
+        let providerFormat = usesProviderFormat || !restored.isEmpty || updated.contains(where: { $0.provider == .google })
+        let encoder = JSONEncoder()
+        let data = try providerFormat ? encoder.encode(ProviderQueueFile(version: 2, jobs: updated, restores: restored)) : encoder.encode(updated)
+        try data.write(to: file, options: .atomic)
+        usesProviderFormat = providerFormat
+        restores = restored
         jobs = updated
     }
 
-    func completedRelease(path: String, libraryID: String, identity: (UInt64, UInt64)) -> FolderJob? {
+    func completedRelease(path: String, libraryID: String, identity: (UInt64, UInt64),
+                          provider: ArchiveProvider = .baidu) -> FolderJob? {
         // A full restore can retire the anchor and later create another one
         // at the same inode. The backend checks the latest job against the
         // actual anchor before authorizing any replacement.
-        return jobs.last { $0.libraryID == libraryID && $0.path == path &&
+        return jobs.last { $0.provider == provider && $0.libraryID == libraryID && $0.path == path &&
             ($0.device, $0.inode) == identity && $0.state == .complete &&
             $0.releaseRoot != nil && $0.rearchiveOf == nil }
     }
 
     func submit(_ folder: URL, libraryID: String, releaseRoot: ReleaseRoot? = nil,
                 confirmedIdentity: (UInt64, UInt64)? = nil, copyRoot: ReleaseRoot? = nil,
-                priorArchive: FolderJob? = nil) throws -> UUID {
+                priorArchive: FolderJob? = nil, provider: ArchiveProvider = .baidu) throws -> UUID {
         guard releaseRoot == nil || confirmedIdentity != nil else { throw queueError("请先确认要释放的文件夹。") }
         guard releaseRoot == nil || copyRoot == nil else { throw queueError("归档任务只可使用一个根目录。") }
-        let (dev, ino) = try FolderJob.identity(folder)
+        let binding = try ArchiveSourceBinding.capture(folder)
+        guard let (dev, ino) = binding.identity else { throw queueError("无法核对所选文件夹的身份。") }
+        try ProviderAllocation.requireAvailable(binding, provider: provider, jobs: jobs, restores: restores)
         if let expected = confirmedIdentity, (dev, ino) != expected {
             throw queueError("所选文件夹在确认期间发生变化，请重新选择。")
         }
         if let prior = priorArchive {
-            guard completedRelease(path: folder.path, libraryID: libraryID, identity: (dev, ino))?.id == prior.id,
+            guard prior.provider == provider,
+                  completedRelease(path: folder.path, libraryID: libraryID, identity: (dev, ino), provider: provider)?.id == prior.id,
                   (releaseRoot ?? copyRoot) == prior.releaseRoot else {
                 throw queueError("原归档记录已改变，请在 Finder 中重新选择。")
             }
         }
-        if let old = jobs.first(where: { $0.libraryID == libraryID && $0.path == folder.path &&
-            $0.device == dev && $0.inode == ino && [.queued, .running, .retrying].contains($0.state) }) {
-            guard old.releaseRoot == releaseRoot && old.copyRoot == copyRoot,
+        if let old = jobs.first(where: { [.queued, .running, .retrying].contains($0.state) &&
+            ProviderAllocation.sameSource(binding, as: $0) }) {
+            guard old.provider == provider && old.libraryID == libraryID && old.path == folder.path &&
+                  old.device == dev && old.inode == ino && old.releaseRoot == releaseRoot && old.copyRoot == copyRoot,
                   old.rearchiveOf == nil || old.rearchiveOf == priorArchive?.id else {
                 throw queueError("这个文件夹已有不同归档方式或根目录的任务，请先等该任务结束。")
             }
@@ -161,7 +216,8 @@ final class FolderQueue {
         let job = FolderJob(id: UUID(), path: folder.path, libraryID: libraryID, device: dev, inode: ino,
                             releaseRoot: releaseRoot, copyRoot: copyRoot, layoutVersion: layoutVersion,
                             sourceRootName: sourceRootName, sourceRootSubpath: sourceRootSubpath, rearchiveOf: priorArchive?.id,
-                            state: .queued, attempts: 0, nextAttempt: nil, detail: "")
+                            state: .queued, attempts: 0, nextAttempt: nil, detail: "",
+                            archiveProvider: provider, sourceBinding: binding)
         try save(jobs + [job])
         return job.id
     }
@@ -170,17 +226,57 @@ final class FolderQueue {
         var updated = jobs
         guard let position = updated.firstIndex(where: { $0.id == id }) else { throw queueError("找不到该归档任务。") }
         change(&updated[position])
+        let old = jobs[position], new = updated[position]
+        guard old.archiveProvider == new.archiveProvider && old.sourceBinding == new.sourceBinding else {
+            throw queueError("任务已分配到指定网盘，不能更改。")
+        }
+        if old.state != new.state && (new.state == .running || (old.state == .failed && new.state == .queued)) {
+            try validateForExecution(new)
+        }
         try save(updated)
     }
 
+    func boundProvider(for folder: URL) throws -> ArchiveProvider? {
+        return try ProviderAllocation.boundProvider(for: ArchiveSourceBinding.capture(folder), jobs: jobs, restores: restores)
+    }
+
+    func reserveRestoredFolder(_ target: URL, provider: ArchiveProvider) throws {
+        let source = try ArchiveSourceBinding.restoreTarget(target)
+        try ProviderAllocation.requireAvailable(source, provider: provider, jobs: jobs, restores: restores)
+        let reservation = ArchiveRestoreReservation(provider: provider, source: source)
+        guard !restores.contains(reservation) else { return }
+        try save(jobs, reserving: restores + [reservation])
+    }
+
+    func validateForExecution(_ job: FolderJob) throws {
+        let source = try ArchiveSourceBinding.capture(URL(fileURLWithPath: job.path, isDirectory: true))
+        guard let identity = source.identity, identity == (job.device, job.inode) else {
+            throw queueError("任务原来的文件夹已移动或替换，请在 Finder 中重新选择。")
+        }
+        try ProviderAllocation.requireAvailable(source, provider: job.provider, jobs: jobs, restores: restores)
+        if let parent = job.rearchiveOf {
+            guard jobs.contains(where: { $0.id == parent && $0.provider == job.provider &&
+                $0.libraryID == job.libraryID && $0.path == job.path && $0.device == job.device && $0.inode == job.inode &&
+                $0.state == .complete && $0.rearchiveOf == nil && $0.releaseRoot != nil }) else {
+                throw queueError("找不到属于该网盘的原归档记录。")
+            }
+        }
+    }
+
     func next(libraryID: String, now: Date = Date()) -> FolderJob? {
-        return jobs.first { $0.libraryID == libraryID && ($0.state == .queued ||
+        return next(libraries: [.baidu: libraryID], now: now)
+    }
+
+    func next(libraries: [ArchiveProvider: String], now: Date = Date()) -> FolderJob? {
+        guard !isPaused else { return nil }
+        return jobs.first { libraries[$0.provider] == $0.libraryID && ($0.state == .queued ||
             ($0.state == .retrying && ($0.nextAttempt ?? .distantPast) <= now)) }
     }
 
-    func existingRestoreRoot(libraryID: String, relative: [String], sourceName: String?, sourceSubpath: [String]) -> URL? {
+    func existingRestoreRoot(libraryID: String, relative: [String], sourceName: String?, sourceSubpath: [String],
+                             provider: ArchiveProvider = .baidu) -> URL? {
         var matches = Set<URL>()
-        for job in jobs where job.libraryID == libraryID && job.sourceRootName == sourceName &&
+        for job in jobs where job.provider == provider && job.libraryID == libraryID && job.sourceRootName == sourceName &&
                 (job.sourceRootSubpath ?? []) == sourceSubpath {
             guard let root = job.releaseRoot ?? job.copyRoot else { continue }
             let url = URL(fileURLWithPath: root.path, isDirectory: true)

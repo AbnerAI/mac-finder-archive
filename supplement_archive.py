@@ -31,7 +31,7 @@ def saved_attributes(fd, display):
     return attributes
 
 
-def make_copy(parent, path, info, old, destination, *, private_permissions):
+def make_copy(parent, path, info, old, destination, *, private_permissions, pause_file=None):
     name = path[-1]
     display = '/'.join(path)
     original = stage_stamp(info)
@@ -52,7 +52,7 @@ def make_copy(parent, path, info, old, destination, *, private_permissions):
                 and permissions == old.get('permissions', file_metadata.DEFAULT_PERMISSIONS)):
             digest = hashlib.sha256()
             for _ in archive.file_chunks(fd, info.st_size, digest):
-                pass
+                archive.check_pause(pause_file)
             expected_digest = digest.hexdigest()
             if expected_digest == old['sha256']:
                 if (stage_stamp(os.fstat(fd)) != original or
@@ -68,6 +68,7 @@ def make_copy(parent, path, info, old, destination, *, private_permissions):
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         with os.fdopen(os.open(destination, flags, file_metadata.PRIVATE_PERMISSIONS), 'wb') as out:
             for block in archive.file_chunks(fd, info.st_size, digest):
+                archive.check_pause(pause_file)
                 out.write(block)
             out.flush()
             file_metadata.apply(out.fileno(), attributes)
@@ -87,7 +88,7 @@ def make_copy(parent, path, info, old, destination, *, private_permissions):
         return row, original
 
 
-def collect_changes(root, tree, destination, *, private_permissions=True):
+def collect_changes(root, tree, destination, *, private_permissions=True, pause_file=None):
     prefix = tree.paths[tree.root['id']] + '/'
     old = {tuple(path[len(prefix):].split('/')): tree.rows[key]
            for key, path in tree.paths.items() if path.startswith(prefix)}
@@ -100,6 +101,7 @@ def collect_changes(root, tree, destination, *, private_permissions=True):
         info = os.fstat(fd)
         directories[parts] = (info.st_dev, info.st_ino)
         for name in sorted(os.listdir(fd)):
+            archive.check_pause(pause_file)
             if archive.is_ignored_item(name, fd) or (not parts and name == ROOT_ENTRY):
                 continue
             path = (*parts, name)
@@ -118,7 +120,7 @@ def collect_changes(root, tree, destination, *, private_permissions=True):
                 if entry.st_dev != volume:
                     raise archive.ArchiveError('文件位于另一卷，请单独归档：' + '/'.join(path))
                 copied = make_copy(fd, path, entry, old.get(path), destination.joinpath(*path),
-                                   private_permissions=private_permissions)
+                                   private_permissions=private_permissions, pause_file=pause_file)
                 if copied is not None:
                     row, stamp = copied
                     files.append(row)
@@ -127,21 +129,23 @@ def collect_changes(root, tree, destination, *, private_permissions=True):
     return files, stamps, directories
 
 
-def save_changes(selected, expected, journal, tree, pairing, *, progress=None, private_permissions=True):
+def save_changes(selected, expected, journal, tree, pairing, *, progress=None, private_permissions=True, pause_file=None):
     """Archive the current local delta. The original cloud archive is read-only."""
     if progress:
         progress('正在扫描本地新增与改动', 0, 0)
+    archive.check_pause(pause_file)
     base = tx._stage_parent(selected, journal)
     with tempfile.TemporaryDirectory(prefix='.baidu-supplement-', dir=base) as work:
         destination = Path(work) / selected.name
         destination.mkdir(mode=0o700)
         with checked_root(selected, expected) as root:
             files, stamps, directories = collect_changes(root, tree, destination,
-                                                         private_permissions=private_permissions)
+                                                         private_permissions=private_permissions, pause_file=pause_file)
         if not files:
             return dict(files=0, cloudRelativePath=None)
         with checked_root(selected, expected) as root:
             for path, stamp in stamps.items():
+                archive.check_pause(pause_file)
                 with contextlib.ExitStack() as stack:
                     parent = root
                     for depth, component in enumerate(path[:-1], 1):
@@ -163,6 +167,7 @@ def save_changes(selected, expected, journal, tree, pairing, *, progress=None, p
         with archive.open_at(destination, archive.READ_DIR) as fd:
             snapshot = archive.FolderSnapshot(destination, fd, pairing['archiveID'], relative_path=relative,
                                               source_root_name=COLLECTION, source_root_subpath=source_subpath,
-                                              skip_hidden=True)
-            report = snapshot.upload(archive.BridgeClient(pairing), progress, relative_path=relative, keep_original=True)
+                                              skip_hidden=True, pause_file=pause_file)
+            report = snapshot.upload(archive.BridgeClient(pairing), progress, relative_path=relative,
+                                     keep_original=True, pause_file=pause_file)
         return dict(files=report['files'], cloudRelativePath='/'.join([COLLECTION, *source_subpath, *relative]))

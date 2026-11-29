@@ -14,7 +14,7 @@ NAME = "百度文件夹归档"
 
 
 def copy_bridge_resources(resources):
-    for module in ("bridge", "bdpan_queue", "folder_backend", "folder_archive", "folder_restore",
+    for module in ("bridge", "bdpan_queue", "colab_batch", "google_colab", "folder_backend", "folder_archive", "folder_restore",
                    "release_local", "release_visible", "file_metadata", "cloud_proofs", "file_entries", "fetch_original",
                    "resident_original", "rearchive", "supplement_archive", "link_targets"):
         shutil.copy2(ROOT / (module + ".py"), resources / (module + ".py"))
@@ -35,12 +35,12 @@ def build(output):
         resources.mkdir()
         services = [dict(NSMenuItem={"default": label}, NSMessage=method, NSPortName="BaiduSelectedFolders",
                          NSRequiredContext={}, NSSendTypes=["public.file-url"], NSTimeout="30000")
-                    for label, method in [("归档文件夹到百度网盘", "archiveSelectedFolder"),
+                    for label, method in [("归档文件夹并保留原件", "archiveSelectedFolder"),
                                           ("归档并释放本地空间", "releaseSelectedFolder")]]
         usage = "归档你选择的文件夹，或按你确认的操作在校验后移除原件或恢复文件。"
         info = dict(CFBundleIdentifier="com.localtest.BaiduSelectedFolders", CFBundleExecutable="BaiduSelectedFolders",
                     CFBundleName="BaiduSelectedFolders", CFBundleDisplayName="百度归档", CFBundlePackageType="APPL",
-                    CFBundleVersion="21", CFBundleShortVersionString="0.6.16", LSMinimumSystemVersion="15.0",
+                    CFBundleVersion="24", CFBundleShortVersionString="0.6.19", LSMinimumSystemVersion="15.0",
                     NSServices=services, NSHighResolutionCapable=True, LSBackgroundOnly=True,
                     NSDesktopFolderUsageDescription=usage, NSDocumentsFolderUsageDescription=usage,
                     NSDownloadsFolderUsageDescription=usage)
