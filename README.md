@@ -8,7 +8,7 @@ Double-click a placeholder to restore a single file to its original path. You ca
 
 ![Mac Finder Archive · Archive and restore files from Finder](assets/cover.png)
 
-Mac Finder Archive runs independently of Zotero. Connected libraries each have a Finder location.
+Mac Finder Archive runs independently of Zotero. The Finder locations are **百度归档** for Baidu and **Google归档** for Google Drive.
 
 Both apps were built from this source and passed local signature verification on an Intel Mac with macOS 15.8.3. The File Provider was built with the macOS 15.2 SDK. The predecessor’s archiving, Finder browsing and on-demand retrieval were also tested on Intel.
 
@@ -56,7 +56,7 @@ python3 -B build-folders.py --output dist
 python3 -B build-provider.py --local-trial --output-dir dist
 ```
 
-In Finder, move **百度文件夹归档.app** and **百度归档.app** from `dist` to your user’s `~/Applications` folder. Create that folder if needed and keep both app filenames. If these bundles already exist in `dist`, build into a fresh output directory. When upgrading, let any transfers finish and quit the older main app from its menu bar menu before replacing the bundles.
+In Finder, move **百度文件夹归档.app** from `dist` to your user’s `~/Applications` folder. Also move **百度归档.app** for Baidu and **Google归档.app** for Google Drive. Keep the filenames, which Finder uses for its sidebar locations. If those bundles already exist in `dist`, build into a fresh output directory. When upgrading, pause transfers or let them finish before quitting the older app and replacing the bundles.
 
 The commands apply local ad hoc signatures for use on the Mac that built the apps. A notarized package for distribution has yet to be verified. If macOS blocks the app from opening, confirm that it came from your local build and follow Apple’s instructions for approving that specific app. [Apple’s instructions for opening apps](https://support.apple.com/en-us/102445)
 
@@ -64,7 +64,7 @@ The commands apply local ad hoc signatures for use on the Mac that built the app
 
 1. Open **百度文件夹归档.app**. In the menu bar, choose **归档 → 打开归档管理窗口** (Archive → Open Archive Manager), then click **连接归档库…** (Connect Archive Library).
 2. For Baidu, select the authorized `bdpan` executable. For Google Drive, follow the setup below. Leave the library ID blank to create a library, or enter your existing library’s ID to reconnect it.
-3. Click **在 Finder 中打开归档** (Open Archive in Finder). If macOS asks you to enable the extension, open **System Settings → General → Login Items & Extensions → File Providers**, click the info button and enable **百度归档**. Then click **在 Finder 中打开归档** again. You can then open **百度归档** under **Locations** in Finder’s sidebar. [Apple’s extension settings guide](https://support.apple.com/en-gb/guide/mac-help/mtusr003/mac)
+3. Click **在 Finder 中打开归档** (Open Archive in Finder). If macOS asks you to enable an extension, open **System Settings → General → Login Items & Extensions → File Providers**, click the info button and enable **百度归档**, **Google归档**, or both. Then click **在 Finder 中打开归档** again. The connected library opens under **Locations**. [Apple’s extension settings guide](https://support.apple.com/en-gb/guide/mac-help/mtusr003/mac)
 
 #### Google Drive with Colab CLI
 
@@ -83,14 +83,9 @@ Google uploads use batches and up to four concurrent workers. Cloud files are st
 
 ## Usage
 
-In Finder, right-click a folder and choose an action from **Services**. You can also open the manager from the **归档** menu in the menu bar.
+In Finder, right-click a folder and choose **百度归档** or **Google归档** from **Services**. Review the source and destination before confirming. The app replaces verified originals with placeholders after the cloud contents and manifest pass verification. For an archive that keeps local originals, open the manager and choose **归档并保留原件…**.
 
-| Finder service | What happens |
-| --- | --- |
-| **归档文件夹并保留原件** (Archive Folder and Keep Originals) | Archives supported items and keeps the originals on your Mac. The **归档并保留原件…** button in the manager does the same. |
-| **归档并释放本地空间** (Archive and Free Local Space) | Asks you to confirm the source and archive location. After the cloud contents and manifest pass verification, the app replaces verified originals with placeholders at their original paths. |
-
-- **Choose one provider per source folder.** When both libraries are connected, Finder asks the first time. Later jobs use the folder’s existing provider. The app also checks parents and subfolders to prevent archiving overlapping trees to both providers.
+- **Choose one provider per source folder.** Use that provider’s service for later jobs. The app also checks parents and subfolders to prevent archiving overlapping trees to both providers.
 - **Browse and restore a single file.** Open the library’s Finder location to browse. Expanding a folder reads the manifest. To restore a file for local editing, double-click the placeholder of the same name in the original folder. The app verifies the download and restores it to that path.
 - **Archive again.** New or edited files are added as new versions under **原件 → 补充归档** (Originals → Additional Archives). When you free space again, files you have closed that still match the archive can be replaced with placeholders again.
 - **View progress or retry.** The **归档** menu and Archive Manager show progress and errors. Retry failed jobs from the manager. Closing the window leaves the app running in the background. Keep the app running for archive browsing and on-demand retrieval.
@@ -104,7 +99,7 @@ If the source is in a two-way sync folder, the sync client may propagate local d
 ## Restore a folder or move to a new Mac
 
 1. Save the provider and **归档库编号** (archive library ID) shown in the manager. The ID locates your library. Your storage provider handles authorization separately.
-2. On another Mac, install both apps and set up the original provider with the same cloud account. Then enter its existing ID in **连接归档库…** (Connect Archive Library).
+2. On another Mac, install the main app and the original provider’s Finder host. Sign in with the same cloud account and enter the existing library ID in **连接归档库…** (Connect Archive Library).
 3. Click **恢复文件夹…** (Restore Folder). Select an archive, choose a destination for the original archive root, and review the resulting path before confirming. Ordinary folders use their parent as the root. For example, if you archived `Reference` from your old Desktop, select your new Desktop to restore its `Reference` folder there. If you registered a sync root using **同步盘根目录…** (Sync Folder Root), the app restores the folder relative to that root.
 
 You can also browse the originals on the Baidu Netdisk website or in its client at `我的应用数据/bdpan/MacArchiveLab/我的文件夹/<library-id>/原件/`. The Archive Manager can copy the Baidu path for a selected job.
@@ -118,7 +113,7 @@ Finder Services submit a folder to the menu bar app. The provider recorded for t
 ## Troubleshooting
 
 - **The Services item is missing.** Open the main app from `~/Applications` and verify that Finder has selected a local folder. You can also start the job from the Archive Manager.
-- **The Finder location is missing.** Check that both apps are in your user’s `~/Applications`, enable the extension in System Settings, then click **在 Finder 中打开归档** again in the manager.
+- **The Finder location is missing.** Check that the main app and the provider’s Finder host are in your user’s `~/Applications`. Enable that extension in System Settings, then click **在 Finder 中打开归档** again in the manager.
 - **The CLI fails verification or needs authorization.** Check the version, architecture and SHA-256 if the binary fails verification. If its authorization has expired, use the Baidu login flow on this Mac again, then retry the job. [Baidu’s authorization instructions](https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/reference/authentication.md)
 - **Baidu reports error 20013 while initializing its app folder.** Starting in 0.6.16, the app checks the destination and retries an interrupted upload if it confirms that the file is absent. Matching cloud files are verified and reused. If Baidu keeps returning the error, the archive remains incomplete and local originals are preserved.
 - **Google upload reports a missing session or mount.** Reconnect the named Colab session, mount Drive and retry or resume the same job. You can browse and restore existing archives using the connected desktop Drive.

@@ -35,12 +35,12 @@ def build(output):
         resources.mkdir()
         services = [dict(NSMenuItem={"default": label}, NSMessage=method, NSPortName="BaiduSelectedFolders",
                          NSRequiredContext={}, NSSendTypes=["public.file-url"], NSTimeout="30000")
-                    for label, method in [("归档文件夹并保留原件", "archiveSelectedFolder"),
-                                          ("归档并释放本地空间", "releaseSelectedFolder")]]
+                    for label, method in [("百度归档", "archiveSelectedFolderToBaidu"),
+                                          ("Google归档", "archiveSelectedFolderToGoogle")]]
         usage = "归档你选择的文件夹，或按你确认的操作在校验后移除原件或恢复文件。"
         info = dict(CFBundleIdentifier="com.localtest.BaiduSelectedFolders", CFBundleExecutable="BaiduSelectedFolders",
                     CFBundleName="BaiduSelectedFolders", CFBundleDisplayName="百度归档", CFBundlePackageType="APPL",
-                    CFBundleVersion="24", CFBundleShortVersionString="0.6.19", LSMinimumSystemVersion="15.0",
+                    CFBundleVersion="25", CFBundleShortVersionString="0.6.20", LSMinimumSystemVersion="15.0",
                     NSServices=services, NSHighResolutionCapable=True, LSBackgroundOnly=True,
                     NSDesktopFolderUsageDescription=usage, NSDocumentsFolderUsageDescription=usage,
                     NSDownloadsFolderUsageDescription=usage)

@@ -208,6 +208,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         guard let raw = domain.userInfo?["libraryReader"] as? Data else {
             throw NSFileProviderError(.providerNotFound)
         }
+        guard let host = FinderArchiveProvider.packaged else { throw NSFileProviderError(.providerNotFound) }
+        let recorded = domain.userInfo?["archiveProvider"] as? String
+        // The original Baidu extension also serves its pre-migration Google
+        // domains so previously created Finder aliases keep their identity.
+        if host == .googleDrive && recorded != host.rawValue { throw NSFileProviderError(.providerNotFound) }
         let access = try TreeConnection.read(raw)
         guard domain.identifier.rawValue == "com.localtest.MacArchiveLab.library." + access.archiveID
             else { throw NSFileProviderError(.providerNotFound) }
@@ -219,7 +224,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
     private func lookup(_ id: NSFileProviderItemIdentifier, in store: ProviderLibrary) throws -> ArchiveItem {
         if id == .rootContainer {
-            return ArchiveItem(rootName: domain.displayName.isEmpty ? "百度归档" : domain.displayName)
+            let rootName = FinderArchiveProvider.packaged?.displayName ?? "文件夹归档"
+            return ArchiveItem(rootName: domain.displayName.isEmpty ? rootName : domain.displayName)
         }
         if id == .trashContainer || id == .workingSet { throw NSFileProviderError(.noSuchItem) }
         let cached = try store.items(refresh: false)
