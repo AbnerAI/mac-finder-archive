@@ -5,7 +5,6 @@ import Network
 
 private let fm = FileManager.default
 private let appID = "com.localtest.BaiduSelectedFolders"
-private let providerID = "com.localtest.MacArchiveLab.Finder.LocalTrial"
 
 private func failure(_ message: String) -> NSError {
     return NSError(domain: appID, code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -165,7 +164,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     private let libraryLabel = NSTextField(wrappingLabelWithString: "")
     private var window: NSWindow?
     private var presentingRelease = false
-    private var pendingReleaseFolders = [URL]()
+    private var pendingReleaseFolders: [(URL, ArchiveProvider?)] = []
     private var bridges: [String: RunningBridge] = [:]
     private let table = NSTableView()
     private var store: FolderQueue?
@@ -203,7 +202,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.delegate = self
-        let intro = NSTextField(wrappingLabelWithString: "在 Finder 中右键文件夹，从 Services 选择归档方式。每个文件夹只绑定一个网盘。隐藏项和常见临时文件留在本机。")
+        let intro = NSTextField(wrappingLabelWithString: "在 Finder 中右键文件夹，从 Services 选择「百度归档」或「Google归档」，再确认释放本地空间。每个文件夹只绑定一个网盘。隐藏项和常见临时文件留在本机。")
         status.isSelectable = true
         libraryLabel.isSelectable = true
         for text in [intro, status, libraryLabel] { text.preferredMaxLayoutWidth = 610 }
@@ -598,9 +597,17 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         return options.indices.contains(offset) ? options[offset] : nil
     }
 
-    private func archiveProvider(for folder: URL) throws -> ArchiveProvider? {
+    private func archiveProvider(for folder: URL, requested: ArchiveProvider? = nil) throws -> ArchiveProvider? {
         guard let store = store else { throw failure("本机归档队列未能打开。") }
-        if let provider = try store.boundProvider(for: folder) {
+        let bound = try store.boundProvider(for: folder)
+        if let requested = requested {
+            if let bound = bound, bound != requested {
+                throw failure("此文件夹或其子目录已绑定" + bound.displayName + "。请从 Services 选择「" + bound.finderName + "」。")
+            }
+            _ = try library(requested)
+            return requested
+        }
+        if let provider = bound {
             _ = try library(provider)
             return provider
         }
@@ -773,25 +780,23 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         return pairing
     }
 
-    private func native(_ pairing: URL, needsSymlinks: Bool = false) throws -> URL? {
-        let applications = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
-        let hosts = ["百度归档.app", "访达文件夹归档试用.app"].compactMap { Bundle(url: applications.appendingPathComponent($0)) }
-        guard let host = hosts.first(where: { candidate in
-            guard candidate.bundleIdentifier == providerID,
-                  (candidate.object(forInfoDictionaryKey: "BaiduFolderProtocolVersion") as? Int) == 2,
-                  let tool = candidate.executableURL else { return false }
-            return fm.isExecutableFile(atPath: tool.path)
-        }), let executable = host.executableURL else {
-            throw failure("请先安装配套的「百度归档.app」访达扩展。")
+    private func native(_ pairing: URL, for library: Library, needsSymlinks: Bool = false) throws -> URL? {
+        let (data, pair) = try readFinderPairing(pairing.path)
+        guard pair.provider == library.provider, pair.archiveID == library.archiveID else {
+            throw failure("本机连接与所选网盘的归档库不一致，请重新连接。")
+        }
+        guard let host = pair.provider.finderHosts().first, let executable = host.executableURL else {
+            throw failure("请先安装配套的「" + pair.provider.finderName + ".app」访达扩展。")
         }
         if needsSymlinks && host.object(forInfoDictionaryKey: "BaiduFolderSymlinks") as? Bool != true {
             throw failure("请更新配套的访达扩展，以便 Finder 正确打开归档里的符号链接。")
         }
-        let handle = try FileHandle(forReadingFrom: pairing)
-        defer { handle.closeFile() }
-        let result = try command(executable, ["--register-library", "-"], input: handle)
+        let input = Pipe()
+        input.fileHandleForWriting.write(data)
+        input.fileHandleForWriting.closeFile()
+        let result = try command(executable, ["--register-library", "-"], input: input.fileHandleForReading)
         guard !result.contains("userEnabled=0") else {
-            let name = host.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "百度归档"
+            let name = host.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? pair.provider.finderName
             throw failure("请打开 System Settings → General → Login Items & Extensions → File Providers，启用「" + name + "」。")
         }
         for line in result.components(separatedBy: .newlines) where line.hasPrefix("OPEN_URL=") {
@@ -809,7 +814,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
               let config = available.first(where: { $0.provider == provider }) else { return }
         connection.async {
             do {
-                let url = try self.native(self.start(config))
+                let url = try self.native(self.start(config), for: config)
                 DispatchQueue.main.async {
                     if let location = url, NSWorkspace.shared.open(location) { self.message("已打开归档位置。") }
                     else { self.message("请从 Finder 的 Locations 打开已连接的归档库。") }
@@ -866,18 +871,27 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
     }
 
-    @objc(releaseSelectedFolder:userData:error:)
-    func releaseSelectedFolder(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+    @objc(archiveSelectedFolderToBaidu:userData:error:)
+    func archiveSelectedFolderToBaidu(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        serviceRelease(board, provider: .baidu, error: error)
+    }
+
+    @objc(archiveSelectedFolderToGoogle:userData:error:)
+    func archiveSelectedFolderToGoogle(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        serviceRelease(board, provider: .google, error: error)
+    }
+
+    private func serviceRelease(_ board: NSPasteboard, provider: ArchiveProvider, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
         guard let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
               urls.count == 1, urls[0].isFileURL else { error.pointee = "请选择一个文件夹。"; return }
         let selected = urls[0]
-        // Return to Finder before showing panels, so the service timeout does not limit the user's choice.
-        DispatchQueue.main.async { self.prepareRelease(selected) }
+        // Return to Finder first so its Services timeout cannot interrupt confirmation.
+        DispatchQueue.main.async { self.prepareRelease(selected, requested: provider) }
     }
 
-    private func prepareRelease(_ url: URL) {
+    private func prepareRelease(_ url: URL, requested: ArchiveProvider? = nil) {
         guard !restoring, !configuring else { message("请等待当前操作完成。"); return }
-        pendingReleaseFolders.append(url)
+        pendingReleaseFolders.append((url, requested))
         guard !presentingRelease else { return }
         presentingRelease = true
         defer {
@@ -885,11 +899,12 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             resumeBackgroundPresentation()
         }
         while !pendingReleaseFolders.isEmpty {
-            confirmSelectedFolder(pendingReleaseFolders.removeFirst())
+            let (folder, provider) = pendingReleaseFolders.removeFirst()
+            confirmSelectedFolder(folder, requested: provider)
         }
     }
 
-    private func confirmSelectedFolder(_ url: URL) {
+    private func confirmSelectedFolder(_ url: URL, requested: ArchiveProvider?) {
         let front = NSWorkspace.shared.frontmostApplication
         defer {
             if let previous = front, previous.processIdentifier != ProcessInfo.processInfo.processIdentifier, NSApp.isActive {
@@ -898,7 +913,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
         do {
             let identity = try FolderJob.identity(url)
-            guard let provider = try archiveProvider(for: url) else { return }
+            guard let provider = try archiveProvider(for: url, requested: requested) else { return }
             let config = try library(provider)
             try checkSource(url, library: config)
             if let original = try priorArchive(for: url, libraryID: config.archiveID, identity: identity, provider: provider),
@@ -968,14 +983,6 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             recordIssue(error.localizedDescription)
             showProgressIssue(error.localizedDescription)
         }
-    }
-
-    @objc(archiveSelectedFolder:userData:error:)
-    func archiveSelectedFolder(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
-        guard let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-              urls.count == 1, urls[0].isFileURL else { error.pointee = "请选择一个文件夹。"; return }
-        let selected = urls[0]
-        DispatchQueue.main.async { self.prepareCopy(selected) }
     }
 
     private func priorArchive(for url: URL, libraryID: String, identity: (UInt64, UInt64),
@@ -1271,7 +1278,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                          "--save-changes"]
         if !releasesSpace { arguments.append("--keep-local") }
         if job.provider == .google { arguments.append("--parallel-colab") }
-        if fileMetadataProviderAvailable(requirePrivatePermissions: true) { arguments.append("--private-permissions") }
+        if fileMetadataProviderAvailable(job.provider, requirePrivatePermissions: true) { arguments.append("--private-permissions") }
         let output = try command(python(), arguments)
         let receipt = try JSONDecoder().decode(RearchiveReceipt.self, from: Data(output.utf8))
         guard !receipt.absent else {
@@ -1382,7 +1389,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                     var arguments = ["-B", try script("folder_archive"), "--folder", url.path,
                                      "--skip-hidden", "--progress-file", progress.path, "--pause-file", pauseFile.path]
                     if job.provider == .google { arguments.append("--parallel-colab") }
-                    if fileMetadataProviderAvailable(requirePrivatePermissions: true) { arguments.append("--private-permissions") }
+                    if fileMetadataProviderAvailable(job.provider, requirePrivatePermissions: true) { arguments.append("--private-permissions") }
                     if let version = job.layoutVersion {
                         guard version == 3, let name = job.sourceRootName, (job.releaseRoot ?? job.copyRoot) != nil else {
                             throw failure("任务的云端目录格式无法识别。请更新应用后重试。")
@@ -1394,8 +1401,8 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                         }
                     }
                     if let root = job.releaseRoot {
-                        guard fileMetadataProviderAvailable() else {
-                            throw failure("请更新配套的「百度归档」扩展，以保留文件的下载来源、隔离标记和标签。原件已保留。")
+                        guard fileMetadataProviderAvailable(job.provider) else {
+                            throw failure("请更新配套的「" + job.provider.finderName + "」扩展，以保留文件的下载来源、隔离标记和标签。原件已保留。")
                         }
                         let journal = directory.appendingPathComponent(job.id.uuidString + ".release.json")
                         arguments += ["--release", "--sync-root", root.path, "--expected-device", String(job.device),
@@ -1451,7 +1458,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                     if skipped > 0 {
                         summary += "已跳过 " + String(skipped) + " 个隐藏项或临时文件，均留在原位置。"
                     }
-                    _ = try self.connection.sync { try self.native(pairing, needsSymlinks: links > 0) }
+                    _ = try self.connection.sync { try self.native(pairing, for: config, needsSymlinks: links > 0) }
                 }
             } catch {
                 let cause = error as NSError

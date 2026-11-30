@@ -2,7 +2,6 @@ import Foundation
 import Darwin
 import CryptoKit
 
-private let aliasProviderID = "com.localtest.MacArchiveLab.Finder.LocalTrial"
 private let aliasMarkerName = "com.localtest.BaiduSelectedFolders.archiveEntry"
 
 private struct AliasRequest: Decodable {
@@ -12,7 +11,50 @@ private struct AliasRequest: Decodable {
     let destination: String
 }
 
-private struct AliasPairing: Decodable { let archiveID: String }
+struct FinderPairing: Decodable {
+    let archiveID: String
+    let provider: ArchiveProvider
+
+    private enum CodingKeys: String, CodingKey { case archiveID, provider }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        archiveID = try fields.decode(String.self, forKey: .archiveID)
+        if fields.contains(.provider) {
+            switch try fields.decode(String.self, forKey: .provider) {
+            case "baidu": provider = .baidu
+            case "googleDrive": provider = .google
+            default: throw aliasError("此归档连接的网盘类型无法识别。")
+            }
+        } else {
+            // Baidu pairings from earlier releases do not have a provider field.
+            provider = .baidu
+        }
+    }
+}
+
+extension ArchiveProvider {
+    var finderName: String { self == .baidu ? "百度归档" : "Google归档" }
+
+    func finderHosts(in applications: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Applications")) -> [Bundle] {
+        let names = self == .baidu ? ["百度归档.app", "访达文件夹归档试用.app"] : ["Google归档.app"]
+        let identity = self == .baidu ? "com.localtest.MacArchiveLab.Finder.LocalTrial"
+                                      : "com.localtest.MacArchiveLab.Finder.GoogleTrial"
+        return names.compactMap { name in
+            guard let host = Bundle(url: applications.appendingPathComponent(name)),
+                  host.bundleIdentifier == identity,
+                  (host.object(forInfoDictionaryKey: "BaiduFolderProtocolVersion") as? Int) == 2,
+                  let executable = host.executableURL,
+                  FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
+            let marker = host.object(forInfoDictionaryKey: "ArchiveFinderProvider")
+            if marker == nil && self == .baidu { return host }
+            guard marker as? String == (self == .baidu ? "baidu" : "googleDrive"),
+                  (host.object(forInfoDictionaryKey: "ArchiveFinderHostVersion") as? Int ?? 0) >= 2 else { return nil }
+            return host
+        }
+    }
+}
 private struct AliasMarker: Codable { let version: Int; let archiveID: String; let rootID: String }
 private struct AliasResult: Encodable {
     let version: Int
@@ -67,40 +109,29 @@ private func openAliasDirectory(_ url: URL) throws -> Int32 {
     return current
 }
 
-func fileMetadataProviderAvailable(requirePrivatePermissions: Bool = false) -> Bool {
-    let applications = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
-    return ["百度归档.app", "访达文件夹归档试用.app"].contains { name in
-        guard let bundle = Bundle(url: applications.appendingPathComponent(name)),
-              bundle.bundleIdentifier == aliasProviderID,
-              (bundle.object(forInfoDictionaryKey: "BaiduFileMetadata") as? Int ?? 0) >= 1,
-              let executable = bundle.executableURL else { return false }
-        // Build 8 provides an owner-only, read-only Finder view. Actual
-        // editable restores happen in our own atomic file replacement path.
-        if requirePrivatePermissions {
-            let version = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-            guard (Int(version) ?? 0) >= 8 else { return false }
-        }
-        return FileManager.default.isExecutableFile(atPath: executable.path)
+func fileMetadataProviderAvailable(_ provider: ArchiveProvider, requirePrivatePermissions: Bool = false) -> Bool {
+    return provider.finderHosts().contains { host in
+        guard (host.object(forInfoDictionaryKey: "BaiduFileMetadata") as? Int ?? 0) >= 1 else { return false }
+        // Build 8 added the owner-only Finder view for private files.
+        let version = host.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        return !requirePrivatePermissions || (Int(version) ?? 0) >= 8
     }
 }
 
-private func aliasFolderURL(pairing: Data, archiveID: String, rootID: String) throws -> URL {
-    let applications = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
-    let candidates = ["百度归档.app", "访达文件夹归档试用.app"].compactMap {
-        Bundle(url: applications.appendingPathComponent($0))
-    }
-    guard let provider = candidates.first(where: {
-        $0.bundleIdentifier == aliasProviderID &&
+private func aliasFolderURL(pairing: Data, pair: FinderPairing, rootID: String,
+                            inspectLegacyGoogle: Bool = false) throws -> URL {
+    guard !inspectLegacyGoogle || pair.provider == .google else { throw aliasError("旧域与当前网盘不一致。") }
+    let hostProvider: ArchiveProvider = inspectLegacyGoogle ? .baidu : pair.provider
+    guard let host = hostProvider.finderHosts().first(where: {
         ($0.object(forInfoDictionaryKey: "BaiduFolderAliases") as? Bool) == true &&
         ($0.object(forInfoDictionaryKey: "BaiduFileMetadata") as? Int ?? 0) >= 1 &&
-        ($0.object(forInfoDictionaryKey: "BaiduFolderProtocolVersion") as? Int) == 2
-    }), let executable = provider.executableURL,
-        FileManager.default.isExecutableFile(atPath: executable.path) else {
-        throw aliasError("请更新配套的「百度归档」扩展，以保留文件的下载来源、隔离标记和标签。原件已保留。")
+        (!inspectLegacyGoogle || ($0.object(forInfoDictionaryKey: "ArchiveFinderHostVersion") as? Int ?? 0) >= 2)
+    }), let executable = host.executableURL else {
+        throw aliasError("请更新配套的「" + pair.provider.finderName + "」扩展，以保留文件的下载来源、隔离标记和标签。原件已保留。")
     }
     let task = Process(), input = Pipe(), output = Pipe()
     task.executableURL = executable
-    task.arguments = ["--library-folder-url", rootID, "-"]
+    task.arguments = [inspectLegacyGoogle ? "--legacy-google-folder-url" : "--library-folder-url", rootID, "-"]
     task.standardInput = input; task.standardOutput = output; task.standardError = output
     try task.run()
     input.fileHandleForWriting.write(pairing)
@@ -112,7 +143,7 @@ private func aliasFolderURL(pairing: Data, archiveID: String, rootID: String) th
         throw aliasError("尚未准备好 Finder 归档入口。" + String(text.suffix(700)))
     }
     let lines = text.components(separatedBy: .newlines)
-    guard lines.contains("registered=1 userEnabled=1"), lines.contains("LIBRARY_ID=" + archiveID),
+    guard lines.contains("registered=1 userEnabled=1"), lines.contains("LIBRARY_ID=" + pair.archiveID),
           lines.contains("ITEM_ID=" + rootID),
           let line = lines.first(where: { $0.hasPrefix("OPEN_URL=") }),
           let url = URL(string: String(line.dropFirst(9))), url.isFileURL,
@@ -144,7 +175,7 @@ private func readAliasRequest() throws -> AliasRequest {
     return request
 }
 
-private func readAliasPairing(_ path: String) throws -> (Data, AliasPairing) {
+func readFinderPairing(_ path: String) throws -> (Data, FinderPairing) {
     let pairURL = URL(fileURLWithPath: path, isDirectory: false)
     let fd = open(pairURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
     guard fd >= 0 else { throw aliasError("无法读取本机归档连接。") }
@@ -155,7 +186,7 @@ private func readAliasPairing(_ path: String) throws -> (Data, AliasPairing) {
           info.st_uid == getuid(), info.st_mode & 0o777 == 0o600,
           info.st_size > 0, info.st_size < 4096 else { throw aliasError("本机归档连接文件不符合要求。") }
     let data = handle.readData(ofLength: 4096)
-    let pair = try JSONDecoder().decode(AliasPairing.self, from: data)
+    let pair = try JSONDecoder().decode(FinderPairing.self, from: data)
     guard let id = UUID(uuidString: pair.archiveID), id.uuidString.lowercased() == pair.archiveID else {
         throw aliasError("归档库标识无效。")
     }
@@ -181,8 +212,8 @@ private func prepareFolderAlias() throws -> Data {
     guard lstat(destination.path, &occupied) != 0, errno == ENOENT else {
         throw aliasError("归档入口暂存位置已被占用。")
     }
-    let (pairing, pair) = try readAliasPairing(request.pairingPath)
-    let target = try aliasFolderURL(pairing: pairing, archiveID: pair.archiveID, rootID: request.rootID)
+    let (pairing, pair) = try readFinderPairing(request.pairingPath)
+    let target = try aliasFolderURL(pairing: pairing, pair: pair, rootID: request.rootID)
     let targetBefore = try aliasStat(target)
     let bookmark = try target.bookmarkData(options: .suitableForBookmarkFile,
                                            includingResourceValuesForKeys: nil, relativeTo: nil)
@@ -244,7 +275,7 @@ private func inspectFolderAlias() throws -> Data {
     guard destination.path == request.destination else { throw aliasError("恢复入口路径无效。") }
     let parentFD = try openAliasDirectory(destination.deletingLastPathComponent())
     defer { close(parentFD) }
-    let (pairing, pair) = try readAliasPairing(request.pairingPath)
+    let (pairing, pair) = try readFinderPairing(request.pairingPath)
     let fd = openat(parentFD, destination.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { throw aliasError("不能读取已有归档入口。") }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -291,16 +322,28 @@ private func inspectFolderAlias() throws -> Data {
     guard marker.version == 1, marker.archiveID == pair.archiveID, marker.rootID == request.rootID else {
         throw aliasError("已有入口属于其他归档，已保留。")
     }
-    let target = try aliasFolderURL(pairing: pairing, archiveID: pair.archiveID, rootID: request.rootID)
-    let targetStat = try aliasStat(target)
     // Reading bookmark data through our descriptor avoids path replacement and
     // never saves the refreshed bookmark, even when its former URL is stale.
     let bookmark = try URL.bookmarkData(withContentsOf: URL(fileURLWithPath: "/dev/fd/" + String(fd)))
     var stale = false
     let resolved = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
                            relativeTo: nil, bookmarkDataIsStale: &stale)
-    guard sameAliasObject(targetStat, try aliasStat(resolved)) else {
-        throw aliasError("已有入口指向另一位置，已保留。")
+    let resolvedStat = try aliasStat(resolved)
+    func verifiedTarget(legacy: Bool) throws -> (URL, stat) {
+        let url = try aliasFolderURL(pairing: pairing, pair: pair, rootID: request.rootID, inspectLegacyGoogle: legacy)
+        let info = try aliasStat(url)
+        guard sameAliasObject(info, resolvedStat) else { throw aliasError("已有入口指向另一位置，已保留。") }
+        return (url, info)
+    }
+    let target: URL, targetStat: stat
+    do {
+        (target, targetStat) = try verifiedTarget(legacy: false)
+    } catch {
+        // Only inspection of an existing, marked Google bookmark can consult
+        // the historical host. That command cannot register or change a domain.
+        guard pair.provider == .google,
+              let legacy = try? verifiedTarget(legacy: true) else { throw error }
+        (target, targetStat) = legacy
     }
     handle.seek(toFileOffset: 0)
     let raw = handle.readData(ofLength: Int(before.st_size) + 1)

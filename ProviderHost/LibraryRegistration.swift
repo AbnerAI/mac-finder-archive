@@ -18,9 +18,7 @@ private struct LibraryStepError: LocalizedError {
     }
 }
 
-private enum RegistrationProvider: String, Decodable {
-    case baidu, googleDrive
-
+private extension FinderArchiveProvider {
     var loginPrompt: String {
         return self == .baidu ? "请先登录百度网盘，再连接归档库。" : "请先连接 Google Drive，再打开归档库。"
     }
@@ -29,19 +27,22 @@ private enum RegistrationProvider: String, Decodable {
         // Keep an existing Baidu name, including the first domain's empty suffix.
         // macOS derives its CloudStorage path from the published display name.
         if self == .baidu, let existing = existing { return existing }
-        let base = self == .baidu ? "" : "Google Drive 归档"
         let short = String(archiveID.prefix(8))
-        let suffix = base.isEmpty ? short : base + " " + short
-        let full = base.isEmpty ? archiveID : base + " " + archiveID
-        if let existing = existing, [base, suffix, full].contains(existing) { return existing }
-        if !occupied.contains(base) && !(self == .baidu && occupied.contains("百度文件夹归档")) { return base }
-        return occupied.contains(suffix) ? full : suffix
+        if let existing = existing, ["", short, archiveID].contains(existing) { return existing }
+        if !occupied.contains("") && !(self == .baidu && occupied.contains("百度文件夹归档")) { return "" }
+        return occupied.contains(short) ? archiveID : short
     }
 }
 
-private struct RegistrationPairing: Decodable { let provider: RegistrationProvider? }
+enum LibraryRegistrationMode {
+    case register, existing, legacyGoogleURL, hideLegacyGoogle
+    var legacyGoogle: Bool { self == .legacyGoogleURL || self == .hideLegacyGoogle }
+}
 
-private func registerLibrary(_ reader: TreeConnection, provider: RegistrationProvider, createIfMissing: Bool, archiveFolderID: String?,
+private struct RegistrationPairing: Decodable { let provider: FinderArchiveProvider? }
+
+private func registerLibrary(_ reader: TreeConnection, provider: FinderArchiveProvider,
+                             mode: LibraryRegistrationMode, archiveFolderID: String?,
                              completion: @escaping (Result<String, Error>) -> Void) {
     let id = NSFileProviderDomainIdentifier("com.localtest.MacArchiveLab.library." + reader.archiveID)
     func fail(_ step: String, _ error: Error) {
@@ -63,7 +64,8 @@ private func registerLibrary(_ reader: TreeConnection, provider: RegistrationPro
         func visible() {
             if let folder = archiveFolderID {
                 guard domain.userEnabled else {
-                    completion(.failure(treeError("请先在系统设置的 File Providers 中启用「百度归档」。"))); return
+                    let host = mode.legacyGoogle ? FinderArchiveProvider.baidu : provider
+                    completion(.failure(treeError("请先在系统设置的 File Providers 中启用「" + host.displayName + "」。"))); return
                 }
                 let item = NSFileProviderItemIdentifier(folder)
                 manager.getUserVisibleURL(for: item) { url, error in
@@ -88,7 +90,7 @@ private func registerLibrary(_ reader: TreeConnection, provider: RegistrationPro
                 completion(.success(status))
             }
         }
-        guard domain.userEnabled else { visible(); return }
+        guard domain.userEnabled, mode != .legacyGoogleURL else { visible(); return }
         manager.signalEnumerator(for: .workingSet) { error in
             if let error = error { fail("通知 Finder 刷新归档项目", error); return }
             manager.signalEnumerator(for: .rootContainer) { error in
@@ -102,18 +104,51 @@ private func registerLibrary(_ reader: TreeConnection, provider: RegistrationPro
         NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
             if let error = error { fail("读取 Finder 归档位置列表", error); return }
             let found = domains.first { $0.identifier == id }
+            if mode.legacyGoogle {
+                guard let legacy = found else {
+                    if mode == .hideLegacyGoogle { completion(.success("legacyPresent=0")) }
+                    else { completion(.failure(treeError("未找到原有的 Google 归档位置。"))) }
+                    return
+                }
+                let marker = legacy.userInfo?["archiveProvider"]
+                let short = String(reader.archiveID.prefix(8))
+                let historicalNames = ["", short, reader.archiveID, "Google Drive 归档",
+                                       "Google Drive 归档 " + short, "Google Drive 归档 " + reader.archiveID]
+                guard matchesReader(legacy), marker as? String == "googleDrive" ||
+                        (marker == nil && historicalNames.contains(legacy.displayName)) else {
+                    completion(.failure(treeError("原 Finder 位置没有匹配的 Google 归档身份和本机配对。"))); return
+                }
+                if marker == nil && mode == .hideLegacyGoogle && allowAdding {
+                    // v0.8 saved only the reader. Authenticate the running bridge
+                    // and its library UUID before hiding an unmarked domain.
+                    // The URL operation already authenticated its per-root catalog.
+                    do {
+                        _ = try ProviderLibrary.decode(LibraryConnection(access: reader).catalog(), archiveID: reader.archiveID)
+                    } catch { fail("核对原 Google 位置的本机连接和归档库", error); return }
+                }
+                if mode == .legacyGoogleURL { refresh(legacy); return }
+                if legacy.isHidden { completion(.success("legacyPresent=1 hidden=1")); return }
+                guard allowAdding else { completion(.failure(treeError("系统尚未确认原 Google 位置已隐藏。"))); return }
+                // Updating the existing registered domain preserves its files and backing store.
+                legacy.isHidden = true
+                NSFileProviderManager.add(legacy) { error in
+                    if let error = error { fail("隐藏原 Google 归档位置", error); return }
+                    find(false)
+                }
+                return
+            }
             let others = domains.filter { $0.identifier != id && $0.identifier.rawValue.hasPrefix("com.localtest.MacArchiveLab.library.") }
             let name = provider.domainName(existing: found?.displayName, occupied: Set(others.map { $0.displayName }),
                                            archiveID: reader.archiveID)
             if let found = found {
                 let recorded = found.userInfo?["archiveProvider"] as? String
-                guard matchesReader(found), recorded == nil || recorded == provider.rawValue else {
+                guard matchesReader(found), recorded == provider.rawValue || (recorded == nil && provider == .baidu) else {
                     completion(.failure(treeError("本机归档连接与现有 Finder 位置不同。请恢复这台 Mac 原有的配对配置。")))
                     return
                 }
                 if found.displayName == name { refresh(found); return }
             }
-            guard found != nil || createIfMissing else {
+            guard found != nil || mode == .register else {
                 completion(.failure(treeError("未找到已注册的归档位置。"))); return
             }
             guard allowAdding else { completion(.failure(treeError("系统尚未确认 Finder 归档位置的名称。"))); return }
@@ -139,15 +174,19 @@ private func registerLibrary(_ reader: TreeConnection, provider: RegistrationPro
     find(true)
 }
 
-func runLibraryRegistration(_ path: String, createIfMissing: Bool = true, archiveFolderID: String? = nil) -> Never {
+func runLibraryRegistration(_ path: String, mode: LibraryRegistrationMode = .register, archiveFolderID: String? = nil) -> Never {
     DispatchQueue.global(qos: .userInitiated).async {
         do {
             let bytes = path == "-" ? FileHandle.standardInput.readData(ofLength: 4096) : try Data(contentsOf: URL(fileURLWithPath: path))
             let writer = try TreeConnection.read(bytes)
             let provider = try JSONDecoder().decode(RegistrationPairing.self, from: bytes).provider ?? .baidu
+            guard let host = FinderArchiveProvider.packaged,
+                  mode.legacyGoogle ? host == .baidu && provider == .googleDrive : host == provider else {
+                fputs("所选归档库与此 Finder 扩展不匹配。\n", stderr); exit(1)
+            }
             let reader = TreeConnection(port: writer.port, token: TreeArchive.digest(Data(("read:" + writer.token).utf8)),
                                         archiveID: writer.archiveID)
-            registerLibrary(reader, provider: provider, createIfMissing: createIfMissing, archiveFolderID: archiveFolderID) { result in
+            registerLibrary(reader, provider: provider, mode: mode, archiveFolderID: archiveFolderID) { result in
                 switch result {
                 case .success(let status): print(status); fflush(stdout); exit(0)
                 case .failure(let error):
