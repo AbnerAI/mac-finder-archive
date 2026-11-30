@@ -12,6 +12,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent
+APP_ICON = ROOT / "assets" / "app-icon.icns"
 HOSTS = {
     "baidu": ("百度归档", "com.localtest.MacArchiveLab.Finder.LocalTrial", "baidu"),
     "google": ("Google归档", "com.localtest.MacArchiveLab.Finder.GoogleTrial", "googleDrive"),
@@ -21,6 +22,7 @@ PROVIDER_EXECUTABLE = "MacArchiveProvider"
 MINIMUM = "15.0"
 VERSION = "1.0"
 BUILD = "10"
+HOST_BUILD = "12"
 
 
 def read_plist(path):
@@ -46,8 +48,9 @@ def write_bundles(host, provider, name, bundle_id, service):
     }
     host_plist = read_plist(ROOT / "Host" / "Info.plist")
     host_plist.update(common, CFBundleIdentifier=bundle_id, CFBundleName=name,
-                      CFBundleExecutable=HOST_EXECUTABLE, BaiduFolderProtocolVersion=2,
-                      BaiduFolderSymlinks=True, BaiduFolderAliases=True)
+                      CFBundleExecutable=HOST_EXECUTABLE, CFBundleVersion=HOST_BUILD,
+                      CFBundleIconFile=APP_ICON.name, BaiduFolderProtocolVersion=2, BaiduFolderSymlinks=True,
+                      BaiduFolderAliases=True)
     write_plist(host / "Info.plist", host_plist)
 
     provider_plist = read_plist(ROOT / "Extension" / "Info.plist")
@@ -103,6 +106,7 @@ def build(args):
                         "-o", work / PROVIDER_EXECUTABLE], check=True)
         subprocess.run([*compile_args, "-module-name", "MacArchiveHost",
                         *shared, ROOT / "ProviderHost" / "LibraryRegistration.swift", ROOT / "Host" / "main.swift",
+                        ROOT / "Launcher" / "ArchiveManagerLaunch.swift",
                         "-o", work / HOST_EXECUTABLE], check=True)
         if args.check_build:
             print("Finder 扩展与宿主程序已编译并链接。")
@@ -118,6 +122,9 @@ def build(args):
             for contents, executable in ((host, HOST_EXECUTABLE), (provider, PROVIDER_EXECUTABLE)):
                 (contents / "MacOS").mkdir(parents=True)
                 shutil.copy2(work / executable, contents / "MacOS" / executable)
+            resources = host / "Resources"
+            resources.mkdir()
+            shutil.copy2(APP_ICON, resources / APP_ICON.name)
             write_bundles(host, provider, name, bundle_id, provider_key)
             for bundle in (extension, app):
                 subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none",

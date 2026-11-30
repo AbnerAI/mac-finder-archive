@@ -77,6 +77,7 @@ final class FolderProgressWindow: NSPanel {
     }
 
     func showIssue(_ message: String) {
+        title = "归档进度"
         folder.stringValue = "归档未能开始"
         folder.toolTip = nil
         phase.stringValue = "请查看原因"
@@ -90,6 +91,7 @@ final class FolderProgressWindow: NSPanel {
     }
 
     func update(job: FolderJob, stage: String, verified: Int, total: Int, queuePaused: Bool) {
+        title = job.provider.finderName + "进度"
         folder.stringValue = job.cloudRelativePath
         folder.toolTip = job.path
         let waitingPaused = queuePaused && job.state.isWaiting

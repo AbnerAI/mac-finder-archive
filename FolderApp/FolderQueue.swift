@@ -96,9 +96,10 @@ private func queueError(_ message: String) -> NSError {
     return NSError(domain: "FolderArchiveQueue", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
 
-// An older app accepts only a JSON array and treats every row as a Baidu job.
-// Once Google is used, a tagged file keeps an older app from dispatching it.
+// Version 3 requires independent pause markers. Older apps must reject these queues
+// rather than dispatch jobs using only the legacy global marker.
 private struct ProviderQueueFile: Codable {
+    static let currentVersion = 3
     let version: Int
     let jobs: [FolderJob]
     let restores: [ArchiveRestoreReservation]?
@@ -107,16 +108,12 @@ private struct ProviderQueueFile: Codable {
 // The app's main thread owns the store. Commit the new list before exposing it or starting work.
 final class FolderQueue {
     private let file: URL
-    let pauseFile: URL
     private var lock: Int32 = -1
-    private var usesProviderFormat = false
     private var restores: [ArchiveRestoreReservation] = []
     private(set) var jobs: [FolderJob] = []
-    private(set) var isPaused = false
 
     init(directory: URL) throws {
         file = directory.appendingPathComponent("folder-queue.json")
-        pauseFile = directory.appendingPathComponent("folder-queue.paused")
         let fd = open(directory.appendingPathComponent("folder-queue.lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw queueError("无法打开本机归档队列。") }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
@@ -124,50 +121,69 @@ final class FolderQueue {
             throw queueError("另一个归档窗口正在管理队列。")
         }
         lock = fd
-        isPaused = FileManager.default.fileExists(atPath: pauseFile.path)
-        if FileManager.default.fileExists(atPath: file.path) {
+        let fm = FileManager.default
+        var version = 1
+        var saved: [FolderJob] = []
+        if fm.fileExists(atPath: file.path) {
             let data = try Data(contentsOf: file), decoder = JSONDecoder()
-            let saved: [FolderJob]
             if let snapshot = try? decoder.decode(ProviderQueueFile.self, from: data) {
-                guard snapshot.version == 2 else { throw queueError("队列由更新版本创建，请更新归档应用。") }
+                guard snapshot.version == 2 || snapshot.version == ProviderQueueFile.currentVersion else {
+                    throw queueError("队列由更新版本创建，请更新归档应用。")
+                }
+                version = snapshot.version
                 saved = snapshot.jobs
-                usesProviderFormat = true
                 restores = snapshot.restores ?? []
             } else {
                 saved = try decoder.decode([FolderJob].self, from: data)
             }
-            var restored = saved
-            for index in restored.indices where restored[index].state == .running {
-                restored[index].state = .queued
-                if isPaused { restored[index].attempts = max(0, restored[index].attempts - 1) }
-                restored[index].detail = "将重新核验上次已上传的内容。"
-            }
-            if saved.contains(where: { $0.state == .running }) || (!usesProviderFormat && saved.contains(where: { $0.provider == .google })) {
-                try save(restored)
-            } else { jobs = saved }
         }
+
+        let needsUpgrade = version != ProviderQueueFile.currentVersion
+        if needsUpgrade && fm.fileExists(atPath: directory.appendingPathComponent("folder-queue.paused").path) {
+            // Keep the old marker for rollback. If either write is interrupted, the
+            // old format still triggers this migration on the next launch.
+            try setPaused(true, for: .baidu)
+            try setPaused(true, for: .google)
+        }
+        var restored = saved
+        for index in restored.indices where restored[index].state == .running {
+            restored[index].state = .queued
+            if isPaused(for: restored[index].provider) {
+                restored[index].attempts = max(0, restored[index].attempts - 1)
+            }
+            restored[index].detail = "将重新核验上次已上传的内容。"
+        }
+        if needsUpgrade || saved.contains(where: { $0.state == .running }) {
+            try save(restored)
+        } else { jobs = saved }
     }
 
     deinit { if lock >= 0 { close(lock) } }
 
-    func setPaused(_ paused: Bool) throws {
-        guard paused != isPaused else { return }
+    func pauseFile(for provider: ArchiveProvider) -> URL {
+        return file.deletingLastPathComponent().appendingPathComponent("folder-queue.\(provider.rawValue).paused")
+    }
+
+    func isPaused(for provider: ArchiveProvider) -> Bool {
+        return FileManager.default.fileExists(atPath: pauseFile(for: provider).path)
+    }
+
+    func setPaused(_ paused: Bool, for provider: ArchiveProvider) throws {
+        guard paused != isPaused(for: provider) else { return }
+        let marker = pauseFile(for: provider)
         if paused {
             // The worker checks this marker before starting new work.
-            try Data().write(to: pauseFile, options: .atomic)
-        } else {
-            try FileManager.default.removeItem(at: pauseFile)
+            try Data().write(to: marker, options: .atomic)
+        } else if unlink(marker.path) != 0 && errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        isPaused = paused
     }
 
     private func save(_ updated: [FolderJob], reserving reservations: [ArchiveRestoreReservation]? = nil) throws {
         let restored = reservations ?? restores
-        let providerFormat = usesProviderFormat || !restored.isEmpty || updated.contains(where: { $0.provider == .google })
-        let encoder = JSONEncoder()
-        let data = try providerFormat ? encoder.encode(ProviderQueueFile(version: 2, jobs: updated, restores: restored)) : encoder.encode(updated)
+        let snapshot = ProviderQueueFile(version: ProviderQueueFile.currentVersion, jobs: updated, restores: restored)
+        let data = try JSONEncoder().encode(snapshot)
         try data.write(to: file, options: .atomic)
-        usesProviderFormat = providerFormat
         restores = restored
         jobs = updated
     }
@@ -263,13 +279,9 @@ final class FolderQueue {
         }
     }
 
-    func next(libraryID: String, now: Date = Date()) -> FolderJob? {
-        return next(libraries: [.baidu: libraryID], now: now)
-    }
-
-    func next(libraries: [ArchiveProvider: String], now: Date = Date()) -> FolderJob? {
-        guard !isPaused else { return nil }
-        return jobs.first { libraries[$0.provider] == $0.libraryID && ($0.state == .queued ||
+    func next(provider: ArchiveProvider, libraryID: String, now: Date = Date()) -> FolderJob? {
+        guard !isPaused(for: provider) else { return nil }
+        return jobs.first { $0.provider == provider && $0.libraryID == libraryID && ($0.state == .queued ||
             ($0.state == .retrying && ($0.nextAttempt ?? .distantPast) <= now)) }
     }
 

@@ -8,9 +8,9 @@ Double-click a placeholder to restore a single file to its original path. You ca
 
 ![Mac Finder Archive · Archive and restore files from Finder](assets/cover.png)
 
-Mac Finder Archive runs independently of Zotero. The Finder locations are **百度归档** for Baidu and **Google归档** for Google Drive.
+Mac Finder Archive runs independently of Zotero. Use **归档** in the Dock to manage both providers. The Finder locations are **百度归档** for Baidu and **Google归档** for Google Drive.
 
-Both apps were built from this source and passed local signature verification on an Intel Mac with macOS 15.8.3. The File Provider was built with the macOS 15.2 SDK. The predecessor’s archiving, Finder browsing and on-demand retrieval were also tested on Intel.
+The background app and File Provider passed local signature verification on an Intel Mac with macOS 15.8.3. The File Provider was built with the macOS 15.2 SDK. The predecessor’s archiving, Finder browsing and on-demand retrieval were also tested on Intel.
 
 ## Installation
 
@@ -56,13 +56,13 @@ python3 -B build-folders.py --output dist
 python3 -B build-provider.py --local-trial --output-dir dist
 ```
 
-In Finder, move **百度文件夹归档.app** from `dist` to your user’s `~/Applications` folder. Also move **百度归档.app** for Baidu and **Google归档.app** for Google Drive. Keep the filenames, which Finder uses for its sidebar locations. If those bundles already exist in `dist`, build into a fresh output directory. When upgrading, pause transfers or let them finish before quitting the older app and replacing the bundles.
+In Finder, move **归档.app** and the background component **百度文件夹归档.app** from `dist` to your user’s `~/Applications` folder. In the same folder, install **百度归档.app** for Baidu and **Google归档.app** for Google Drive, according to which providers you use. Keep the provider app filenames for their Finder locations. To add the shared launcher, drag **归档.app** to the Dock. If those bundles already exist in `dist`, build into a fresh output directory. When upgrading, pause transfers or let them finish before quitting the older background component and replacing it.
 
 The commands apply local ad hoc signatures for use on the Mac that built the apps. A notarized package for distribution has yet to be verified. If macOS blocks the app from opening, confirm that it came from your local build and follow Apple’s instructions for approving that specific app. [Apple’s instructions for opening apps](https://support.apple.com/en-us/102445)
 
 #### 4. Connect the archive library
 
-1. Open **百度文件夹归档.app**. In the menu bar, choose **归档 → 打开归档管理窗口** (Archive → Open Archive Manager), then click **连接归档库…** (Connect Archive Library).
+1. Open **归档** from the Dock or your `~/Applications` folder, then click **连接归档库…** (Connect Archive Library).
 2. For Baidu, select the authorized `bdpan` executable. For Google Drive, follow the setup below. Leave the library ID blank to create a library, or enter your existing library’s ID to reconnect it.
 3. Click **在 Finder 中打开归档** (Open Archive in Finder). If macOS asks you to enable an extension, open **System Settings → General → Login Items & Extensions → File Providers**, click the info button and enable **百度归档**, **Google归档**, or both. Then click **在 Finder 中打开归档** again. The connected library opens under **Locations**. [Apple’s extension settings guide](https://support.apple.com/en-gb/guide/mac-help/mtusr003/mac)
 
@@ -89,7 +89,7 @@ In Finder, right-click a folder and choose **百度归档** or **Google归档** 
 - **Browse and restore a single file.** Open the library’s Finder location to browse. Expanding a folder reads the manifest. To restore a file for local editing, double-click the placeholder of the same name in the original folder. The app verifies the download and restores it to that path.
 - **Archive again.** New or edited files are added as new versions under **原件 → 补充归档** (Originals → Additional Archives). When you free space again, files you have closed that still match the archive can be replaced with placeholders again.
 - **View progress or retry.** The **归档** menu and Archive Manager show progress and errors. Retry failed jobs from the manager. Closing the window leaves the app running in the background. Keep the app running for archive browsing and on-demand retrieval.
-- **Pause or resume.** Use **暂停归档** (Pause Archiving) in the progress window, Archive Manager, or menu bar. The current operation reaches a safe stopping point and the queue waits, even after you reopen the app. Click **继续归档** (Resume Archiving) to continue. Files already uploaded are checked and reused when they match.
+- **Independent queues.** Baidu and Google Drive can each archive one folder at the same time. In the Archive Manager or menu bar, use that provider's pause or resume button. The progress window controls the provider shown there. A paused queue stops at a safe checkpoint and stays paused across restarts. On resume, previously uploaded files are checked and reused when they match. Upgrading a paused shared queue starts both queues paused.
 - **Skipped items.** Dotfiles, Finder-hidden items, Office lock files, and common temporary and cache files stay in the source folder. Unsupported file types, attributes the app cannot restore safely, and file conflicts prompt an error and preserve the originals.
 
 Before freeing space, the app reads back cloud contents as needed and checks SHA-256.
@@ -112,7 +112,7 @@ Finder Services submit a folder to the menu bar app. The provider recorded for t
 
 ## Troubleshooting
 
-- **The Services item is missing.** Open the main app from `~/Applications` and verify that Finder has selected a local folder. You can also start the job from the Archive Manager.
+- **The Services item is missing.** Open **归档** and verify that Finder has selected a local folder. You can also start the job from the Archive Manager.
 - **The Finder location is missing.** Check that the main app and the provider’s Finder host are in your user’s `~/Applications`. Enable that extension in System Settings, then click **在 Finder 中打开归档** again in the manager.
 - **The CLI fails verification or needs authorization.** Check the version, architecture and SHA-256 if the binary fails verification. If its authorization has expired, use the Baidu login flow on this Mac again, then retry the job. [Baidu’s authorization instructions](https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/reference/authentication.md)
 - **Baidu reports error 20013 while initializing its app folder.** Starting in 0.6.16, the app checks the destination and retries an interrupted upload if it confirms that the file is absent. Matching cloud files are verified and reused. If Baidu keeps returning the error, the archive remains incomplete and local originals are preserved.
