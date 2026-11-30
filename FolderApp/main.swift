@@ -33,6 +33,16 @@ private struct RunningBridge {
     let pairing: URL
 }
 
+private final class ArchiveConnection {
+    let queue: DispatchQueue
+    // Only this connection's dispatch queue accesses its running bridges.
+    var bridges: [String: RunningBridge] = [:]
+
+    init(_ provider: ArchiveProvider) {
+        queue = DispatchQueue(label: appID + ".connection." + provider.rawValue)
+    }
+}
+
 private struct Receipt: Decodable {
     let name: String
     let files: Int
@@ -51,6 +61,12 @@ private struct FolderProgress: Decodable {
     let stage: String
     let verified: Int
     let total: Int
+}
+
+private struct ActiveArchive {
+    let id: UUID
+    var stage: String
+    var report: FolderProgress?
 }
 
 private struct FileEntriesReceipt: Decodable { let created: Int; let restored: Int? }
@@ -158,17 +174,17 @@ private func command(_ executable: URL, _ arguments: [String], input: FileHandle
 }
 
 private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSWindowDelegate {
-    private let queue = DispatchQueue(label: appID + ".work")
-    private let connection = DispatchQueue(label: appID + ".connection")
+    private let queue = DispatchQueue(label: appID + ".work", attributes: .concurrent)
+    private let baiduConnection = ArchiveConnection(.baidu)
+    private let googleConnection = ArchiveConnection(.google)
     private let status = NSTextField(wrappingLabelWithString: "")
     private let libraryLabel = NSTextField(wrappingLabelWithString: "")
     private var window: NSWindow?
     private var presentingRelease = false
     private var pendingReleaseFolders: [(URL, ArchiveProvider?)] = []
-    private var bridges: [String: RunningBridge] = [:]
     private let table = NSTableView()
     private var store: FolderQueue?
-    private var active: UUID?
+    private var activeArchives: [ArchiveProvider: ActiveArchive] = [:]
     private var restoring = false
     private var fetchingTicket = false
     private var launchFinished = false
@@ -182,8 +198,6 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     private let networkMonitor = NWPathMonitor()
     private var networkAvailable = false
     private var configuring = false
-    private var activeProgress = ""
-    private var activeReport: FolderProgress?
     private var progressPanel: FolderProgressWindow?
     private var displayedProgressID: UUID?
     private var progressDirectory: URL?
@@ -191,14 +205,15 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var menuBarItem: NSStatusItem?
     private var managerClickMonitor: Any?
     private let queueSummary = NSMenuItem()
-    private let pauseMenuItem = NSMenuItem()
-    private let pauseManagerButton = NSButton()
+    private let managedProviders: [ArchiveProvider] = [.baidu, .google]
+    private let pauseMenuItems: [ArchiveProvider: NSMenuItem] = [.baidu: NSMenuItem(), .google: NSMenuItem()]
+    private let pauseManagerButtons: [ArchiveProvider: NSButton] = [.baidu: NSButton(), .google: NSButton()]
     private var submissionIssue: String?
 
     private func buildManagerWindow() -> NSWindow {
         let window = NSWindow(contentRect: NSMakeRect(0, 0, 690, 490), styleMask: [.titled, .closable, .miniaturizable],
                           backing: .buffered, defer: false)
-        window.title = "百度归档"
+        window.title = "归档"
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.delegate = self
@@ -215,7 +230,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             NSButton(title: "同步盘根目录…", target: self, action: #selector(manageSyncRoots)),
             NSButton(title: "连接归档库…", target: self, action: #selector(configure))])
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("jobs"))
-        column.title = "本机文件夹归档队列"
+        column.title = "本机文件夹归档任务"
         column.width = 585
         table.addTableColumn(column)
         table.usesAlternatingRowBackgroundColors = true
@@ -224,11 +239,16 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         scroll.borderType = .bezelBorder
         let retry = NSButton(title: "重试选中的任务", target: self, action: #selector(retrySelected))
         let showEntries = NSButton(title: "修复原位置", target: self, action: #selector(showSelectedEntries))
-        pauseManagerButton.target = self
-        pauseManagerButton.action = #selector(toggleArchivePause)
-        pauseManagerButton.bezelStyle = .rounded
-        let jobActions = NSStackView(views: [pauseManagerButton, retry, showEntries, NSButton(title: "复制网盘路径", target: self,
-                                                            action: #selector(copyCloudPath))])
+        let pauseButtons = managedProviders.compactMap { provider -> NSButton? in
+            guard let button = pauseManagerButtons[provider] else { return nil }
+            button.target = self
+            button.action = pauseAction(for: provider)
+            button.bezelStyle = .rounded
+            return button
+        }
+        let jobActions = NSStackView(views: pauseButtons + [
+            retry, showEntries, NSButton(title: "复制网盘路径", target: self, action: #selector(copyCloudPath))
+        ])
         let stack = NSStackView(views: [intro, buttons, libraryButtons, libraryLabel, scroll, jobActions, status])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -259,7 +279,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
         let bar = NSMenu(), section = NSMenuItem(), menu = NSMenu()
         bar.addItem(section); section.submenu = menu
-        menu.addItem(withTitle: "退出百度归档", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "退出归档", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = bar
         let actions = NSMenu()
         actions.delegate = self
@@ -267,16 +287,20 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         queueSummary.isEnabled = false
         actions.addItem(queueSummary)
         actions.addItem(.separator())
-        actions.addItem(withTitle: "查看当前进度", action: #selector(showCurrentProgress), keyEquivalent: "").target = self
-        pauseMenuItem.target = self
-        pauseMenuItem.action = #selector(toggleArchivePause)
-        actions.addItem(pauseMenuItem)
+        actions.addItem(withTitle: "查看百度归档进度", action: #selector(showBaiduProgress), keyEquivalent: "").target = self
+        actions.addItem(withTitle: "查看Google归档进度", action: #selector(showGoogleProgress), keyEquivalent: "").target = self
+        for provider in managedProviders {
+            guard let item = pauseMenuItems[provider] else { continue }
+            item.target = self
+            item.action = pauseAction(for: provider)
+            actions.addItem(item)
+        }
         actions.addItem(withTitle: "在 Finder 中打开归档", action: #selector(openLibrary), keyEquivalent: "").target = self
         actions.addItem(withTitle: "打开归档管理窗口", action: #selector(showManager), keyEquivalent: "").target = self
-        actions.addItem(withTitle: "退出百度归档", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
+        actions.addItem(withTitle: "退出归档", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "归档"
-        item.button?.toolTip = "百度归档"
+        item.button?.toolTip = "归档"
         item.menu = actions
         menuBarItem = item
         do {
@@ -296,8 +320,8 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             if let baidu = libraries.first(where: { $0.provider == .baidu }) {
                 migrationIssue = entryMigrations?.latestIssue(libraryID: baidu.archiveID)
             }
-            connection.async {
-                for config in libraries {
+            for config in libraries {
+                connection(for: config.provider).queue.async {
                     do { _ = try self.start(config) }
                     catch { self.recordIssue(error.localizedDescription) }
                 }
@@ -359,7 +383,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     private func drainFetchTickets() {
-        guard launchFinished, active == nil, !restoring, !configuring, !presentingRelease,
+        guard launchFinished, activeArchives.isEmpty, !restoring, !configuring, !presentingRelease,
               !pendingFetchTickets.isEmpty else { return }
         let url = pendingFetchTickets.removeFirst()
         restoring = true
@@ -380,7 +404,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             refreshProgress()
             queue.async {
                 do {
-                    let pairing = try self.connection.sync { try self.start(config) }
+                    let pairing = try self.pairing(for: config)
                     // A reconnect must retain the ticket's original authentication key.
                     _ = try readFetchTicket(url, libraryID: libraryID)
                     let output = try command(python(), ["-B", try script("fetch_original"),
@@ -406,53 +430,88 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         refreshProgress()
     }
 
-    @objc func toggleArchivePause() {
-        guard let store = store, !store.isPaused || active == nil else { return }
+    private func pauseAction(for provider: ArchiveProvider) -> Selector {
+        return provider == .baidu ? #selector(toggleBaiduPause) : #selector(toggleGooglePause)
+    }
+
+    @objc private func toggleBaiduPause() { toggleArchivePause(.baidu) }
+    @objc private func toggleGooglePause() { toggleArchivePause(.google) }
+
+    @objc private func toggleDisplayedArchivePause() {
+        guard let id = displayedProgressID,
+              let job = store?.jobs.first(where: { $0.id == id }) else { return }
+        toggleArchivePause(job.provider)
+    }
+
+    private func toggleArchivePause(_ provider: ArchiveProvider) {
+        guard let store = store else { return }
+        let paused = store.isPaused(for: provider)
+        let running = activeArchives[provider] != nil
+        guard !paused || !running else { return }
         do {
-            try store.setPaused(!store.isPaused)
+            try store.setPaused(!paused, for: provider)
             table.reloadData()
             tick()
-            status.stringValue = store.isPaused ?
-                (active == nil ? "归档已暂停，点击「继续归档」恢复队列。" : "正在暂停，当前操作会先安全完成。") :
-                "已继续归档队列。"
+            let name = provider.finderName
+            status.stringValue = paused ? "已继续" + name + "队列。" :
+                (running ? name + "正在暂停，当前步骤会先安全完成。" : name + "队列已暂停。")
         } catch { message(error.localizedDescription) }
+    }
+
+    private func pauseControl(for provider: ArchiveProvider) -> (title: String, enabled: Bool) {
+        let paused = store?.isPaused(for: provider) == true
+        let pausing = paused && activeArchives[provider] != nil
+        let title = pausing ? provider.finderName + "正在暂停…" : (paused ? "继续" : "暂停") + provider.finderName
+        return (title, store != nil && !pausing)
+    }
+
+    private func runningArchive(for job: FolderJob) -> ActiveArchive? {
+        guard let archive = activeArchives[job.provider], archive.id == job.id else { return nil }
+        return archive
     }
 
     private func refreshProgress() {
         let jobs = store?.jobs ?? []
-        let current = jobs.first { $0.id == active }
-        let paused = store?.isPaused == true
-        let pausing = paused && active != nil
-        let pauseTitle = pausing ? "正在暂停…" : (paused ? "继续归档" : "暂停归档")
-        let pauseEnabled = store != nil && !pausing
-        pauseMenuItem.title = pauseTitle
-        pauseMenuItem.isEnabled = pauseEnabled
-        pauseManagerButton.title = pauseTitle
-        pauseManagerButton.isEnabled = pauseEnabled
-        progressPanel?.updatePauseButton(title: pauseTitle, enabled: pauseEnabled)
+        for provider in managedProviders {
+            let control = pauseControl(for: provider)
+            pauseMenuItems[provider]?.title = control.title
+            pauseMenuItems[provider]?.isEnabled = control.enabled
+            pauseManagerButtons[provider]?.title = control.title
+            pauseManagerButtons[provider]?.isEnabled = control.enabled
+        }
 
+        let running = jobs.compactMap { job -> (FolderJob, ActiveArchive)? in
+            guard let archive = runningArchive(for: job) else { return nil }
+            return (job, archive)
+        }
+        let pausedProviders = managedProviders.filter { store?.isPaused(for: $0) == true }
         var title = "归档"
-        if pausing, let job = current {
-            queueSummary.title = job.cloudRelativePath + " · 正在暂停 · " + activeProgress
-            title = "归档 · 正在暂停"
-        } else if paused && !restoring {
-            queueSummary.title = "归档队列已暂停"
-            title = "归档 · 已暂停"
-        } else if submissionIssue != nil {
-            queueSummary.title = "有操作需要处理，请打开管理窗口"
-            title = "归档 · 需处理"
-        } else if let job = current {
-            queueSummary.title = job.cloudRelativePath + " · " + activeProgress
-            if let value = activeReport, value.total > 0, value.verified < value.total {
+        if let (job, archive) = running.first {
+            queueSummary.title = running.map { entry in
+                let provider = entry.0.provider
+                let phase = pausedProviders.contains(provider) ? "正在暂停" : entry.1.stage
+                return provider.finderName + " · " + phase
+            }.joined(separator: "　")
+            if running.count > 1 {
+                title = "归档 · 2 项处理中"
+            } else if pausedProviders.contains(job.provider) {
+                title = "归档 · 正在暂停"
+            } else if let value = archive.report, value.total > 0, value.verified < value.total {
                 title = "归档 \(value.verified)/\(value.total)"
             } else { title = "归档 · 处理中" }
         } else if restoring {
             queueSummary.title = migratingEntries ? "正在更新旧归档的本机入口" :
                 (fetchingTicket ? "正在取回文件到原位置" : "正在恢复文件夹")
             title = fetchingTicket ? "归档 · 取回中" : "归档 · 恢复中"
-        } else if jobs.contains(where: { $0.state == .queued || $0.state == .retrying }) {
+        } else if submissionIssue != nil {
+            queueSummary.title = "有操作需要处理，请打开管理窗口"
+            title = "归档 · 需处理"
+        } else if jobs.contains(where: { $0.state.isWaiting && !pausedProviders.contains($0.provider) }) {
             queueSummary.title = "有任务正在等候或稍后重试"
             title = "归档 · 等待中"
+        } else if !pausedProviders.isEmpty {
+            queueSummary.title = pausedProviders.map { $0.finderName }.joined(separator: "、") + "队列已暂停"
+            title = "归档 · 已暂停"
         } else if jobs.contains(where: { $0.state == .failed }) {
             queueSummary.title = "队列中有需要处理的任务"
             title = "归档 · 需处理"
@@ -468,20 +527,26 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         menuBarItem?.button?.title = title
         menuBarItem?.button?.toolTip = queueSummary.title
         if let id = displayedProgressID, let job = jobs.first(where: { $0.id == id }) {
-            var report = id == active ? activeReport : nil
+            let archive = runningArchive(for: job)
+            let paused = pausedProviders.contains(job.provider)
+            let control = pauseControl(for: job.provider)
+            progressPanel?.updatePauseButton(title: control.title, enabled: control.enabled)
+            var report = archive?.report
             if paused && job.state.isWaiting, let directory = progressDirectory,
                let data = try? Data(contentsOf: directory.appendingPathComponent(id.uuidString + ".json")) {
                 report = try? JSONDecoder().decode(FolderProgress.self, from: data)
             }
-            progressPanel?.update(job: job, stage: id == active ? (report?.stage ?? activeProgress) : "",
+            progressPanel?.update(job: job, stage: report?.stage ?? archive?.stage ?? "",
                                   verified: report?.verified ?? 0, total: report?.total ?? 0, queuePaused: paused)
+        } else {
+            progressPanel?.updatePauseButton(title: "暂停归档", enabled: false)
         }
     }
 
     private func progressWindow() -> FolderProgressWindow {
         if let panel = progressPanel { return panel }
         let panel = FolderProgressWindow(target: self, showManager: #selector(showManager),
-                                         togglePause: #selector(toggleArchivePause))
+                                         togglePause: #selector(toggleDisplayedArchivePause))
         progressPanel = panel
         return panel
     }
@@ -493,11 +558,14 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         panel.orderFrontRegardless()
     }
 
-    @objc func showCurrentProgress() {
-        if let issue = submissionIssue { showProgressIssue(issue); return }
+    @objc private func showBaiduProgress() { showCurrentProgress(for: .baidu) }
+    @objc private func showGoogleProgress() { showCurrentProgress(for: .google) }
+
+    private func showCurrentProgress(for provider: ArchiveProvider) {
         guard let store = store else { showManager(); return }
-        let waiting = store.isPaused ? store.jobs.first(where: { $0.state.isWaiting }) : nil
-        guard let id = active ?? waiting?.id ?? store.jobs.last?.id else { showManager(); return }
+        let waiting = store.jobs.first { $0.provider == provider && $0.state.isWaiting }
+        let last = store.jobs.last { $0.provider == provider }
+        guard let id = activeArchives[provider]?.id ?? waiting?.id ?? last?.id else { showManager(); return }
         showProgress(id)
     }
 
@@ -515,15 +583,17 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { return false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if active != nil || restoring { message("文件操作正在进行，完成后可以退出。"); return .terminateCancel }
+        if !activeArchives.isEmpty || restoring { message("文件操作正在进行，完成后可以退出。"); return .terminateCancel }
         return .terminateNow
     }
     func applicationWillTerminate(_ note: Notification) {
         if let monitor = managerClickMonitor { NSEvent.removeMonitor(monitor) }
         timer?.invalidate()
         networkMonitor.cancel()
-        connection.sync {
-            for endpoint in bridges.values where endpoint.process.isRunning { endpoint.process.terminate() }
+        for connection in [baiduConnection, googleConnection] {
+            connection.queue.sync {
+                for endpoint in connection.bridges.values where endpoint.process.isRunning { endpoint.process.terminate() }
+            }
         }
     }
     private var managerIsShowing: Bool {
@@ -561,10 +631,11 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         if manager.isMiniaturized { manager.deminiaturize(nil) }
         manager.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        refreshProgress()
         if let issue = submissionIssue {
             status.stringValue = issue
         } else if table.selectedRow < 0, let jobs = store?.jobs,
-                  let row = jobs.firstIndex(where: { $0.id == active }) ?? jobs.indices.last {
+                  let row = jobs.firstIndex(where: { runningArchive(for: $0) != nil }) ?? jobs.indices.last {
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             table.scrollRowToVisible(row)
         }
@@ -624,14 +695,14 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         try JSONEncoder().encode(config).write(to: support().appendingPathComponent(config.settingsFile), options: .atomic)
         displayLibraries()
         submissionIssue = nil
-        connection.async {
+        connection(for: config.provider).queue.async {
             do { _ = try self.start(config); self.message("已连接" + config.provider.displayName + "归档库。") }
             catch { self.recordIssue(error.localizedDescription) }
         }
     }
 
     @objc func configure() {
-        guard active == nil, !restoring, !configuring else { message("请等待当前操作完成。"); return }
+        guard activeArchives.isEmpty, !restoring, !configuring else { message("请等待当前操作完成。"); return }
         configuring = true
         defer { configuring = false; resumeBackgroundPresentation() }
         guard let provider = chooseProvider("连接归档库", options: [.baidu, .google]) else { return }
@@ -735,12 +806,20 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         return Library(binary: cli, archiveID: id.uuidString.lowercased(), google: options)
     }
 
+    private func connection(for provider: ArchiveProvider) -> ArchiveConnection {
+        return provider == .baidu ? baiduConnection : googleConnection
+    }
+
+    private func pairing(for config: Library) throws -> URL {
+        return try connection(for: config.provider).queue.sync { try start(config) }
+    }
+
     private func start(_ config: Library) throws -> URL {
-        if let current = bridges[config.archiveID] {
-            guard current.library.provider == config.provider else { throw failure("两个网盘不能复用归档库编号。") }
+        let connection = self.connection(for: config.provider)
+        if let current = connection.bridges[config.archiveID] {
             if current.process.isRunning && current.library == config { return current.pairing }
             if current.process.isRunning { current.process.terminate(); current.process.waitUntilExit() }
-            bridges.removeValue(forKey: config.archiveID)
+            connection.bridges.removeValue(forKey: config.archiveID)
         }
         guard UUID(uuidString: config.archiveID) != nil else { throw failure("归档库 ID 无效。") }
         let root = try support().appendingPathComponent(config.archiveID)
@@ -776,7 +855,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             }
             Thread.sleep(forTimeInterval: 0.12)
         }
-        bridges[config.archiveID] = RunningBridge(library: config, process: task, pairing: pairing)
+        connection.bridges[config.archiveID] = RunningBridge(library: config, process: task, pairing: pairing)
         return pairing
     }
 
@@ -812,7 +891,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         guard !available.isEmpty else { message("请先连接归档库。"); return }
         guard let provider = chooseProvider("打开 Finder 归档位置", options: available.map({ $0.provider })),
               let config = available.first(where: { $0.provider == provider }) else { return }
-        connection.async {
+        connection(for: provider).queue.async {
             do {
                 let url = try self.native(self.start(config), for: config)
                 DispatchQueue.main.async {
@@ -1051,10 +1130,10 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         guard let jobs = store?.jobs, jobs.indices.contains(row) else { return nil }
         let job = jobs[row]
         let label: String
-        let paused = store?.isPaused == true
+        let paused = store?.isPaused(for: job.provider) == true
         switch job.state {
         case .queued: label = paused ? "已暂停" : "等候中"
-        case .running: label = paused ? "正在暂停" : (activeProgress.isEmpty ? "处理中" : activeProgress)
+        case .running: label = paused ? "正在暂停" : (runningArchive(for: job)?.stage ?? "处理中")
         case .retrying: label = paused ? "已暂停" : "稍后自动重试"
         case .failed: label = "需处理"
         case .complete: label = job.releaseRoot == nil ? "已校验" : "已释放"
@@ -1080,8 +1159,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         let row = table.selectedRow
         guard let jobs = store?.jobs, jobs.indices.contains(row) else { return }
         let job = jobs[row]
-        status.stringValue = job.state == .running && !activeProgress.isEmpty ? activeProgress :
-            (job.detail.isEmpty ? job.path : job.detail)
+        status.stringValue = runningArchive(for: job)?.stage ?? (job.detail.isEmpty ? job.path : job.detail)
     }
 
     @discardableResult
@@ -1100,7 +1178,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     @objc func showSelectedEntries() {
-        guard active == nil, !restoring, !configuring else { message("请等待当前操作完成。"); return }
+        guard activeArchives.isEmpty, !restoring, !configuring else { message("请等待当前操作完成。"); return }
         guard let jobs = store?.jobs, jobs.indices.contains(table.selectedRow),
               let directory = progressDirectory else { message("请先选中一个已释放的归档任务。"); return }
         let selected = jobs[table.selectedRow]
@@ -1121,7 +1199,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
             status.stringValue = "正在修复原位置：核验本机已有正文，其余显示文件替身…"
             queue.async {
                 do {
-                    let pairing = try self.connection.sync { try self.start(config) }
+                    let pairing = try self.pairing(for: config)
                     let journal = directory.appendingPathComponent(job.id.uuidString + ".release.json")
                     let result = try self.showEntries(for: job, journal: journal, pairing: pairing, repairExisting: true)
                     DispatchQueue.main.async {
@@ -1148,7 +1226,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     @objc func restoreFolder() {
-        guard active == nil, !restoring, !configuring, !presentingRelease else { message("请等待当前操作完成。"); return }
+        guard activeArchives.isEmpty, !restoring, !configuring, !presentingRelease else { message("请等待当前操作完成。"); return }
         let available = connectedLibraries()
         guard !available.isEmpty else { message("请先连接归档库。"); return }
         restoring = true
@@ -1157,7 +1235,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         status.stringValue = "正在读取" + provider.displayName + "的可恢复目录…"
         queue.async {
             do {
-                let pairing = try self.connection.sync { try self.start(config) }
+                let pairing = try self.pairing(for: config)
                 let output = try command(python(), ["-B", try script("folder_restore"), "--pairing", pairing.path, "--list"])
                 let options = try JSONDecoder().decode([RestoreOption].self, from: Data(output.utf8))
                 guard options.allSatisfy({ $0.valid }) else { throw failure("云端恢复清单包含无效的相对路径。") }
@@ -1187,7 +1265,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     private func upgradeOldEntries(_ config: Library, jobs: [FolderJob], directory: URL) {
-        guard launchFinished, Date() >= migrationNotBefore, networkAvailable, active == nil,
+        guard launchFinished, Date() >= migrationNotBefore, networkAvailable, activeArchives.isEmpty,
               !restoring, !configuring, !presentingRelease, pendingFetchTickets.isEmpty,
               let migrations = entryMigrations,
               let job = migrations.next(in: jobs, libraryID: config.archiveID) else { return }
@@ -1198,7 +1276,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
         queue.async {
             var issue: String?
             do {
-                let pairing = try self.connection.sync { try self.start(config) }
+                let pairing = try self.pairing(for: config)
                 _ = try self.showEntries(for: job, journal: journal, pairing: pairing,
                                          repairExisting: true, automatic: true)
             } catch { issue = error.localizedDescription }
@@ -1267,7 +1345,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     private func rearchiveSummary(_ job: FolderJob, original: FolderJob, directory: URL,
                                   progress: URL, pauseFile: URL, config: Library) throws -> String {
-        let pairing = try connection.sync { try start(config) }
+        let pairing = try self.pairing(for: config)
         let journal = directory.appendingPathComponent(original.id.uuidString + ".release.json")
         let releasesSpace = job.releaseRoot != nil
         var arguments = ["-B", try script("rearchive"), "--folder", job.path,
@@ -1319,29 +1397,40 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     private func tick() {
         defer { refreshProgress() }
-        if active == nil && !pendingFetchTickets.isEmpty { drainFetchTickets() }
+        if activeArchives.isEmpty && !pendingFetchTickets.isEmpty { drainFetchTickets() }
         guard !restoring, !configuring, let store = store, let directory = progressDirectory else { return }
-        if let id = active {
-            let file = directory.appendingPathComponent(id.uuidString + ".json")
+        var stageChanged = false
+        for (provider, var archive) in activeArchives {
+            let file = directory.appendingPathComponent(archive.id.uuidString + ".json")
             if let bytes = try? Data(contentsOf: file),
                let value = try? JSONDecoder().decode(FolderProgress.self, from: bytes) {
-                activeReport = value
+                archive.report = value
                 let count = value.total == 0 ? "" : "（已处理 " + String(value.verified) + "/" + String(value.total) + "）"
                 let current = value.stage + count
-                if current != activeProgress { activeProgress = current; table.reloadData(); displaySelection() }
+                stageChanged = stageChanged || current != archive.stage
+                archive.stage = current
+                activeArchives[provider] = archive
             }
-            return
         }
-        guard !store.isPaused else { return }
+        if stageChanged { table.reloadData(); displaySelection() }
+        // Allow already running archives to finish before fetching a file back
+        // to its source location. Avoid starving the fetch with new jobs.
+        guard pendingFetchTickets.isEmpty else { return }
         let connected = connectedLibraries()
-        let ids = Dictionary(uniqueKeysWithValues: connected.map { ($0.provider, $0.archiveID) })
-        guard let job = store.next(libraries: ids),
-              let config = connected.first(where: { $0.provider == job.provider }) else {
-            if let baidu = connected.first(where: { $0.provider == .baidu }) {
-                upgradeOldEntries(baidu, jobs: store.jobs, directory: directory)
+        for config in connected {
+            guard self.store != nil else { return }
+            let provider = config.provider
+            if activeArchives[provider] == nil, let job = store.next(provider: provider, libraryID: config.archiveID) {
+                startArchive(job, config: config, store: store, directory: directory)
             }
-            return
         }
+        if self.store != nil, activeArchives.isEmpty, !store.isPaused(for: .baidu),
+           let baidu = connected.first(where: { $0.provider == .baidu }) {
+            upgradeOldEntries(baidu, jobs: store.jobs, directory: directory)
+        }
+    }
+
+    private func startArchive(_ job: FolderJob, config: Library, store: FolderQueue, directory: URL) {
         let original: FolderJob?
         do {
             try store.validateForExecution(job)
@@ -1366,11 +1455,9 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                 if let original = original { $0.rearchiveOf = original.id }
             }
         } catch { recordIssue(error.localizedDescription); return }
-        active = job.id
-        activeProgress = "正在核对原文件夹"
-        activeReport = nil
+        activeArchives[job.provider] = ActiveArchive(id: job.id, stage: "正在核对原文件夹", report: nil)
         let progress = directory.appendingPathComponent(job.id.uuidString + ".json")
-        let pauseFile = store.pauseFile
+        let pauseFile = store.pauseFile(for: job.provider)
         try? fm.removeItem(at: progress)
         table.reloadData()
         queue.async {
@@ -1418,7 +1505,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                                           "--root-inode", String(root.inode)]
                         }
                     }
-                    let pairing = try self.connection.sync { try self.start(config) }
+                    let pairing = try self.pairing(for: config)
                     arguments += ["--pairing", pairing.path]
                     let response = try command(python(), arguments)
                     let record = try JSONDecoder().decode(Receipt.self, from: Data(response.utf8))
@@ -1458,7 +1545,9 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                     if skipped > 0 {
                         summary += "已跳过 " + String(skipped) + " 个隐藏项或临时文件，均留在原位置。"
                     }
-                    _ = try self.connection.sync { try self.native(pairing, for: config, needsSymlinks: links > 0) }
+                    _ = try self.connection(for: job.provider).queue.sync {
+                        try self.native(pairing, for: config, needsSymlinks: links > 0)
+                    }
                 }
             } catch {
                 let cause = error as NSError
@@ -1470,10 +1559,10 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                     summary += (verified ? " 连接 Finder 时遇到问题：" : "归档未完成：") + error.localizedDescription
                 }
             }
-            if let file = try? support().appendingPathComponent("最近归档.txt") {
-                try? Data(summary.utf8).write(to: file, options: .atomic)
-            }
             DispatchQueue.main.async {
+                if let file = try? support().appendingPathComponent("最近归档.txt") {
+                    try? Data(summary.utf8).write(to: file, options: .atomic)
+                }
                 do {
                     try store.update(job.id) { entry in
                         entry.detail = summary
@@ -1496,9 +1585,7 @@ private final class FolderApp: NSObject, NSApplicationDelegate, NSTableViewDataS
                     self.recordIssue("未能保存任务结果，请重启应用以重新核验。" + error.localizedDescription)
                 }
                 if entriesCurrent { self.rememberEntryFormat(job) }
-                self.active = nil
-                self.activeProgress = ""
-                self.activeReport = nil
+                self.activeArchives.removeValue(forKey: job.provider)
                 self.table.reloadData()
                 self.displaySelection()
                 self.tick()
